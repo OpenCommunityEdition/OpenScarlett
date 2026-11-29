@@ -289,21 +289,49 @@ static void crash_dump(EXCEPTION_POINTERS* e) {
     char at[32];
     if (GetEnvironmentVariableA("XSL_CRASH_DUMP_AT", at, sizeof at) && _strtoui64(at, nullptr, 16) != a - b) return;
     if (InterlockedExchange(&done, 1)) return;
+    const CONTEXT* cx = e->ContextRecord;
+    const struct { const char* name; DWORD64 v; } regs[] = {
+        {"rax", cx->Rax}, {"rbx", cx->Rbx}, {"rcx", cx->Rcx}, {"rdx", cx->Rdx}, {"rsi", cx->Rsi}, {"rdi", cx->Rdi},
+        {"rbp", cx->Rbp}, {"rsp", cx->Rsp}, {"r8", cx->R8},   {"r9", cx->R9},   {"r10", cx->R10}, {"r11", cx->R11},
+        {"r12", cx->R12}, {"r13", cx->R13}, {"r14", cx->R14}, {"r15", cx->R15}};
+    {
+        std::string t;
+        for (auto& r : regs) { char h[40]; snprintf(h, sizeof h, " %s %llx", r.name, (unsigned long long)r.v); t += h; }
+        XSL_ERR(CH, "registers at +%llx:%s", (unsigned long long)(a - b), t.c_str());
+    }
     // XSL_CRASH_PEEK=<item>,...: bytes of the title's memory at that moment, logged. An item is
-    // rva:len (address in the executable) or *rva:off:len (the pointer stored at rva, plus off).
+    // rva:len (address in the executable), *rva:off:len (the pointer stored at rva, plus off), or
+    // @reg[+-]off:len (a register's value plus off, e.g. @rdx-38:40).
     char peek[1024];
     if (GetEnvironmentVariableA("XSL_CRASH_PEEK", peek, sizeof peek)) {
         for (char* it = strtok(peek, ","); it; it = strtok(nullptr, ",")) {
             // leading '*'s: pointers followed; then rva, one offset per pointer, and the length
             int levels = 0;
             char* q = it;
+            uintptr_t at = 0;
+            uint64_t len = 8;
+            if (*q == '@') {
+                char name[8] = {};
+                int n = 0;
+                for (q++; isalnum((unsigned char)*q) && n < 7; q++) name[n++] = *q;
+                for (auto& r : regs)
+                    if (!strcmp(r.name, name)) at = (uintptr_t)r.v;
+                if (*q == '+' || *q == '-') { bool neg = *q == '-'; uint64_t o = _strtoui64(q + 1, &q, 16); at = neg ? at - o : at + o; }
+                if (*q == ':') len = _strtoui64(q + 1, &q, 16);
+                len = std::min<uint64_t>(len ? len : 8, 64);
+                std::string hex;
+                if (!at || IsBadReadPtr((void*)at, (UINT_PTR)len)) hex = "(unreadable)";
+                else for (uint64_t k = 0; k < len; k++) { char h[4]; snprintf(h, sizeof h, "%02x", ((const uint8_t*)at)[k]); hex += h; }
+                XSL_ERR(CH, "peek %s -> %llx: %s", it, (unsigned long long)at, hex.c_str());
+                continue;
+            }
             while (*q == '*') { levels++; q++; }
             uint64_t vals[8] = {};
             int nv = 0;
             vals[nv++] = _strtoui64(q, &q, 16);
             while (*q == ':' && nv < 8) vals[nv++] = _strtoui64(q + 1, &q, 16);
-            uint64_t len = nv > levels + 1 ? vals[levels + 1] : 8;
-            uintptr_t at = b + vals[0];
+            len = nv > levels + 1 ? vals[levels + 1] : 8;
+            at = b + vals[0];
             bool bad = false;
             for (int l = 0; l < levels && !bad; l++) {
                 uintptr_t ptr = 0;
@@ -3493,12 +3521,22 @@ void trace_pso_stream(const void* stream, size_t size) {
             break;
         }
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1: {
-            n = sizeof(StreamSub<D3D12_DEPTH_STENCIL_DESC>);
+            n = t == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 ? sizeof(StreamSub<D3D12_DEPTH_STENCIL_DESC1>) : sizeof(StreamSub<D3D12_DEPTH_STENCIL_DESC>);
             auto& d = ((const StreamSub<D3D12_DEPTH_STENCIL_DESC>*)(p + o))->v;
             out += fmt(" depth(en %d write %d func %d stencil %d)", d.DepthEnable, d.DepthWriteMask, d.DepthFunc, d.StencilEnable);
             break;
         }
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT: n = sizeof(StreamSub<D3D12_INPUT_LAYOUT_DESC>); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT: {
+            n = sizeof(StreamSub<D3D12_INPUT_LAYOUT_DESC>);
+            auto& il = ((const StreamSub<D3D12_INPUT_LAYOUT_DESC>*)(p + o))->v;
+            out += " input(";
+            for (UINT i = 0; i < il.NumElements && il.pInputElementDescs; i++) {
+                auto& e = il.pInputElementDescs[i];
+                out += fmt("%s%s%u fmt %d slot %u off %u", i ? ", " : "", e.SemanticName ? e.SemanticName : "?", e.SemanticIndex, (int)e.Format, e.InputSlot, e.AlignedByteOffset);
+            }
+            out += ")";
+            break;
+        }
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE: n = sizeof(StreamSub<UINT>); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY: n = sizeof(StreamSub<UINT>); out += fmt(" topo %u", ((const StreamSub<UINT>*)(p + o))->v); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS: {
