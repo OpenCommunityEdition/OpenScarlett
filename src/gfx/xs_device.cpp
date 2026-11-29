@@ -64,6 +64,21 @@ HRESULT D3DAPI D_CreateCommandList(ID3D12Device* d, UINT, D3D12_COMMAND_LIST_TYP
     desc.Type = t;
     return D_CreateCommandListX(d, &desc, a, pso, riid, out);
 }
+// Each feature the title asks about, once: what it was told (the leading dwords of the answer).
+// Titles made for one console take paths of their own when told a feature is missing.
+static void note_feature(D3D12_FEATURE f, const void* data, UINT size, HRESULT hr) {
+    static std::mutex mu;
+    static std::set<int> seen;
+    std::lock_guard<std::mutex> g(mu);
+    if (!seen.insert((int)f).second || seen.size() > 48) return;
+    std::string v;
+    for (UINT i = 0; data && i + 4 <= size && i < 48; i += 4) {
+        char b[12];
+        snprintf(b, sizeof b, " %x", ((const uint32_t*)data)[i / 4]);
+        v += b;
+    }
+    XSL_INFO(CH, "CheckFeatureSupport(feature %d, %u bytes) %08lx:%s", (int)f, size, hr, v.c_str());
+}
 HRESULT D3DAPI D_CheckFeatureSupport(ID3D12Device* d, D3D12_FEATURE f, void* data, UINT size) {
     HRESULT hr = pc::check_feature_support(DPC(d), f, data, size);
     if (hr == E_INVALIDARG && size > 8) {
@@ -75,6 +90,7 @@ HRESULT D3DAPI D_CheckFeatureSupport(ID3D12Device* d, D3D12_FEATURE f, void* dat
                 memset(tmp.data() + pcSize, 0, size - pcSize);
                 memcpy(data, tmp.data(), size);
                 XSL_TRACE(CH, "CheckFeatureSupport(%d): console struct %u bytes, PC %u", (int)f, size, pcSize);
+                note_feature(f, data, size, S_OK);
                 return S_OK;
             }
         }
@@ -88,6 +104,7 @@ HRESULT D3DAPI D_CheckFeatureSupport(ID3D12Device* d, D3D12_FEATURE f, void* dat
         static volatile long n = 0;
         if (InterlockedIncrement(&n) == 1) XSL_INFO(CH, "ray tracing reported as unsupported (XSL_NO_RAYTRACING)");
     }
+    note_feature(f, data, size, hr);
     if (f == D3D12_FEATURE_FEATURE_LEVELS && data && size >= sizeof(D3D12_FEATURE_DATA_FEATURE_LEVELS)) {
         auto* fl = (D3D12_FEATURE_DATA_FEATURE_LEVELS*)data;
         std::string req;
@@ -162,6 +179,10 @@ HRESULT D3DAPI D_CreateDescriptorHeap(ID3D12Device* d, const D3D12_DESCRIPTOR_HE
     PcObj h = nullptr;
     HRESULT hr = pc::create_descriptor_heap(DPC(d), desc, &h);
     if (FAILED(hr)) return hr;
+    // CPU-only view heaps: console-layout slots too (titles read descriptors through these handles).
+    if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && !(desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
+        if (uint64_t slots = desc_stage_heap(DEV(d), pc::heap_cpu_start(h), desc->NumDescriptors, pc::descriptor_increment(DPC(d), desc->Type)))
+            return make_rtv_dsv_shadow_heap(DEV(d), h, desc, slots, riid, out);
     if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)   // staging heap: payloads of its views (never freed: small)
         desc_staging_heap(pc::heap_cpu_start(h), desc->NumDescriptors, pc::descriptor_increment(DPC(d), desc->Type), true);
     if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
@@ -197,20 +218,41 @@ HRESULT D3DAPI D_CreateRootSignature(ID3D12Device* d, UINT, const void* blob, SI
     XSL_TRACE("gfx.cmd", "CreateRootSignature -> %p", rs);
     return make_simple(DEV(d), Kind::RootSignature, rs, riid, out);
 }
-// A pipeline whose console-only shaders cannot be translated yet gets a placeholder PSO (its draws
-// and dispatches are skipped) instead of failing, which titles treat as fatal.
-// XSL_PLACEHOLDER_PSO=0 disables this.
+// A pipeline the PC runtime does not create gets a placeholder PSO (its draws and dispatches are
+// skipped) instead of failing, which titles treat as fatal (on the console a pipeline is always
+// created): console-only shaders not translated yet, translated ones the runtime rejects, and the
+// title's own DXIL when the GPU lacks optional features its shaders need (16-bit shader ops before
+// DirectX 12 Ultimate, for one) or the driver fails to compile it. XSL_PLACEHOLDER_PSO=0 disables this.
+static bool placeholders_on() {
+    static const bool on = [] { char b[4]; return !(GetEnvironmentVariableA("XSL_PLACEHOLDER_PSO", b, 4) && b[0] == '0'); }();
+    return on;
+}
+// Why the pipeline this thread just failed to create gets a placeholder (logged for the first few).
+static std::string placeholder_reason(HRESULT hr) {
+    std::string why;
+    char b[80];
+    if (pc::had_untranslated()) {
+        why = pc::untranslated_reason();
+    } else if (*pc::pso_failure_note()) {
+        why = pc::pso_failure_note();
+    } else if (*pc::missing_host_features()) {
+        why = std::string("needs ") + pc::missing_host_features() + ", which the GPU lacks";
+    } else {
+        snprintf(b, sizeof b, "rejected by the PC runtime (%08lx)", hr);
+        why = b;
+    }
+    static volatile long n = 0;
+    if (InterlockedIncrement(&n) <= 12) {
+        if (pc::had_untranslated()) XSL_WARN(CH, "pipeline with untranslated console shaders: placeholder PSO (its work is skipped)");
+        else if (*pc::translated_keys()) XSL_WARN(CH, "pipeline of translated shaders %s %s: placeholder PSO (its work is skipped)", pc::translated_keys(), why.c_str());
+        else XSL_WARN(CH, "pipeline of the title's DXIL %s: placeholder PSO (its work is skipped)", why.c_str());
+    }
+    return why;
+}
 static HRESULT pso_result(Device* dev, HRESULT hr, PcObj pso, REFIID riid, void** out) {
     if (SUCCEEDED(hr)) return make_simple(dev, Kind::Pso, pso, riid, out);
-    static const bool on = [] { char b[4]; return !(GetEnvironmentVariableA("XSL_PLACEHOLDER_PSO", b, 4) && b[0] == '0'); }();
-    const bool translated = *pc::translated_keys() != 0;
-    if (!on || (!pc::had_untranslated() && !translated)) return hr;
-    static volatile long n = 0;
-    if (InterlockedIncrement(&n) <= 8) {
-        if (pc::had_untranslated()) XSL_WARN(CH, "pipeline with untranslated console shaders: placeholder PSO (its work is skipped)");
-        else XSL_WARN(CH, "pipeline of translated shaders %s rejected by the PC runtime (%08lx): placeholder PSO (its work is skipped)", pc::translated_keys(), hr);
-    }
-    std::string why = pc::had_untranslated() ? pc::untranslated_reason() : "rejected by the PC runtime";
+    if (!placeholders_on() || (hr == DXGI_ERROR_DEVICE_REMOVED && !pc::had_untranslated() && !*pc::translated_keys())) return hr;
+    std::string why = placeholder_reason(hr);
     HRESULT r = make_simple(dev, Kind::Pso, nullptr, riid, out);
     if (SUCCEEDED(r) && out) placeholder_note(*out, why.c_str());
     return r;
@@ -666,7 +708,7 @@ static HRESULT compute_pso_pending(ID3D12Device* d, const D3D12_COMPUTE_PIPELINE
             pc::note_pso_rs(pso, x.pRootSignature, true);
             pc::note_pso_own_rs(pso, own, true);
             hdr(obj)->pc = pso;
-        } else placeholder_note(obj, pc::had_untranslated() ? pc::untranslated_reason() : "rejected by the PC runtime");
+        } else placeholder_note(obj, placeholder_reason(hr).c_str());
         if (titleRs) pc::release(titleRs);
         { std::lock_guard<std::mutex> g(g_pending_mu); g_pending.erase(obj); }
         Release((IGraphicsUnknown*)obj);

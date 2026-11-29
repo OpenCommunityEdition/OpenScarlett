@@ -383,4 +383,34 @@ bool sanitize_container(const void* in, size_t inSize, void** out, size_t* outSi
 
 void free_container(void* p) { free(p); }
 
+bool root_signature_container(const void* in, size_t inSize, void** out, size_t* outSize) {
+    auto* d = static_cast<const uint8_t*>(in);
+    if (inSize < 32 || rd32(d) != fourcc("DXBC")) return false;
+    const uint32_t total = rd32(d + 24), count = rd32(d + 28);
+    if (total > inSize || count < 2 || 32 + 4ull * count > total) return false;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t off = rd32(d + 32 + 4 * i);
+        if (off + 8ull > total) return false;
+        const uint32_t cc = rd32(d + off), sz = rd32(d + off + 4);
+        if (cc != fourcc("RTS0")) continue;
+        if (off + 8ull + sz > total) return false;
+        const size_t size = 32 + 4 + 8 + ((sz + 3) & ~size_t(3));
+        auto* o = static_cast<uint8_t*>(calloc(1, size));
+        memcpy(o, d, 24);   // magic, checksum (rewritten below), version
+        wr32(o + 24, uint32_t(size));
+        wr32(o + 28, 1);
+        wr32(o + 32, 36);
+        wr32(o + 36, cc);
+        wr32(o + 40, uint32_t((sz + 3) & ~size_t(3)));
+        memcpy(o + 44, d + off + 8, sz);
+        uint32_t sum[4];
+        dxbc_checksum(o, size, sum);
+        memcpy(o + 4, sum, 16);
+        *out = o;
+        *outSize = size;
+        return true;
+    }
+    return false;
+}
+
 }  // namespace pc

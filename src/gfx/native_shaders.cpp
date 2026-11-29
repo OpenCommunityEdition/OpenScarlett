@@ -6,7 +6,8 @@
 // XSL_NATIVE_SHADERS=0 never translates; =1 translates every shader that has precompiled code
 // (A/B testing against the DXIL path); default: only shaders without DXIL.
 // XSL_SHADER_CACHE=<dir> overrides the cache directory (%LOCALAPPDATA%\OpenScarlett\shadercache).
-// XSL_DUMP_SHADERS=<dir> writes each translated container and its HLSL (XSL_DUMP_KEYS=<keys>: these
+// XSL_DUMP_SHADERS=<dir> writes each translated container and its HLSL, and the container of each
+// shader whose compile is put off (XSL_DUMP_KEYS=<keys>: these
 // are translated again even when cached, so they are dumped too).
 // XSL_NATIVE_STAGES=VS,PS,... limits translation to those stages (testing).
 // XSL_SKIP_SHADERS=<key,...> treats those shaders as untranslatable (debugging GPU hangs).
@@ -227,6 +228,17 @@ void dump(uint64_t key, const void* in, size_t n, const std::string& hlsl, const
     write_file(w + L".cso", in, n);
     std::string t = hlsl.empty() ? "// " + note + "\n" : hlsl;
     write_file(w + L".hlsl", t.data(), t.size());
+}
+// A shader whose compile is put off (deferred to the compile workers): with XSL_DUMP_SHADERS its
+// container is saved too, once, so that xsl-warm can compile what a run met but did not finish
+// before the next one (a title's world loads with hundreds of these on a cold cache).
+void dump_deferred(uint64_t key, const void* in, size_t n) {
+    static const char* d = getenv("XSL_DUMP_SHADERS");
+    if (!d || !*d) return;
+    char base[600];
+    snprintf(base, sizeof base, "%s\\%016llx.cso", d, (unsigned long long)key);
+    std::wstring w(base, base + strlen(base));
+    if (GetFileAttributesW(w.c_str()) == INVALID_FILE_ATTRIBUTES) write_file(w, in, n);
 }
 
 // The root signature a dumped shader was translated against, when it is not its own (<key>.rs).
@@ -508,6 +520,7 @@ bool native_translate(const void* in, size_t n, void** out, size_t* outSize) {
     }
     if (cached) XSL_INFO(CH, "shader %016llx (%s): from cache", (unsigned long long)key, gpucode::kind_name(c.kind));
     if (!cached && t_defer_compile && !t_dry && ovr.empty()) {
+        dump_deferred(key, in, n);
         t_compile_deferred = true;
         t_untranslated = noFallback;
         return false;
@@ -550,6 +563,7 @@ bool native_translate(const void* in, size_t n, void** out, size_t* outSize) {
         if (r.ok && c.kind == gpucode::ProgramKind::VS) note_vs_output(in, n, r.hlsl);
         if (r.ok && !ovr.empty()) r.hlsl.assign(ovr.begin(), ovr.end());
         if (r.ok && t_defer_giant && !t_dry && ovr.empty() && r.hlsl.size() >= kGiantHlsl) {
+            dump_deferred(key, in, n);
             t_compile_deferred = true;
             t_untranslated = noFallback;
             return false;

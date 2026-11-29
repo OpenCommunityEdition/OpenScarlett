@@ -2,6 +2,7 @@
 // PC half of d3d12_xs.dll: PC Direct3D 12 (Windows runtime, or Wine/vkd3d).
 #include <windows.h>
 #include <d3d12.h>
+#include <d3d12shader.h>
 #include <dxgi1_6.h>
 
 #include <algorithm>
@@ -288,21 +289,49 @@ static void crash_dump(EXCEPTION_POINTERS* e) {
     char at[32];
     if (GetEnvironmentVariableA("XSL_CRASH_DUMP_AT", at, sizeof at) && _strtoui64(at, nullptr, 16) != a - b) return;
     if (InterlockedExchange(&done, 1)) return;
+    const CONTEXT* cx = e->ContextRecord;
+    const struct { const char* name; DWORD64 v; } regs[] = {
+        {"rax", cx->Rax}, {"rbx", cx->Rbx}, {"rcx", cx->Rcx}, {"rdx", cx->Rdx}, {"rsi", cx->Rsi}, {"rdi", cx->Rdi},
+        {"rbp", cx->Rbp}, {"rsp", cx->Rsp}, {"r8", cx->R8},   {"r9", cx->R9},   {"r10", cx->R10}, {"r11", cx->R11},
+        {"r12", cx->R12}, {"r13", cx->R13}, {"r14", cx->R14}, {"r15", cx->R15}};
+    {
+        std::string t;
+        for (auto& r : regs) { char h[40]; snprintf(h, sizeof h, " %s %llx", r.name, (unsigned long long)r.v); t += h; }
+        XSL_ERR(CH, "registers at +%llx:%s", (unsigned long long)(a - b), t.c_str());
+    }
     // XSL_CRASH_PEEK=<item>,...: bytes of the title's memory at that moment, logged. An item is
-    // rva:len (address in the executable) or *rva:off:len (the pointer stored at rva, plus off).
+    // rva:len (address in the executable), *rva:off:len (the pointer stored at rva, plus off), or
+    // @reg[+-]off:len (a register's value plus off, e.g. @rdx-38:40).
     char peek[1024];
     if (GetEnvironmentVariableA("XSL_CRASH_PEEK", peek, sizeof peek)) {
         for (char* it = strtok(peek, ","); it; it = strtok(nullptr, ",")) {
             // leading '*'s: pointers followed; then rva, one offset per pointer, and the length
             int levels = 0;
             char* q = it;
+            uintptr_t at = 0;
+            uint64_t len = 8;
+            if (*q == '@') {
+                char name[8] = {};
+                int n = 0;
+                for (q++; isalnum((unsigned char)*q) && n < 7; q++) name[n++] = *q;
+                for (auto& r : regs)
+                    if (!strcmp(r.name, name)) at = (uintptr_t)r.v;
+                if (*q == '+' || *q == '-') { bool neg = *q == '-'; uint64_t o = _strtoui64(q + 1, &q, 16); at = neg ? at - o : at + o; }
+                if (*q == ':') len = _strtoui64(q + 1, &q, 16);
+                len = std::min<uint64_t>(len ? len : 8, 64);
+                std::string hex;
+                if (!at || IsBadReadPtr((void*)at, (UINT_PTR)len)) hex = "(unreadable)";
+                else for (uint64_t k = 0; k < len; k++) { char h[4]; snprintf(h, sizeof h, "%02x", ((const uint8_t*)at)[k]); hex += h; }
+                XSL_ERR(CH, "peek %s -> %llx: %s", it, (unsigned long long)at, hex.c_str());
+                continue;
+            }
             while (*q == '*') { levels++; q++; }
             uint64_t vals[8] = {};
             int nv = 0;
             vals[nv++] = _strtoui64(q, &q, 16);
             while (*q == ':' && nv < 8) vals[nv++] = _strtoui64(q + 1, &q, 16);
-            uint64_t len = nv > levels + 1 ? vals[levels + 1] : 8;
-            uintptr_t at = b + vals[0];
+            len = nv > levels + 1 ? vals[levels + 1] : 8;
+            at = b + vals[0];
             bool bad = false;
             for (int l = 0; l < levels && !bad; l++) {
                 uintptr_t ptr = 0;
@@ -2979,7 +3008,11 @@ HRESULT_T create_root_signature(PcObj dev, const void* blob, size_t size, PcObj*
 HRESULT_T create_root_signature_ex(PcObj dev, const void* blob, size_t size, PcObj* out, bool heaps) {
     void* clean = nullptr;
     size_t cleanSize = 0;
-    bool owned = sanitize_container(blob, size, &clean, &cleanSize);
+    // A shader container gives the root signature its RTS0 part holds; its program plays no part
+    // (a translated program carries the same RTS0), so it is left out. Translating it here made a
+    // title that creates root signatures from its upscaler's shaders wait on its render thread for
+    // their translations (megabytes of HLSL with a cold cache), long enough for its watchdog.
+    bool owned = root_signature_container(blob, size, &clean, &cleanSize) || sanitize_container(blob, size, &clean, &cleanSize);
     const void* use = owned ? clean : blob;
     size_t useSize = owned ? cleanSize : size;
     std::vector<uint8_t> ext;
@@ -3110,8 +3143,199 @@ static HRESULT cached_pso(uint64_t key, const void*& cachedPtr, SIZE_T& cachedSi
 void table_note_stage(PcObj pso, const void* code, size_t size);
 void table_forget(PcObj pso);
 static bool no_blend_on_integers(D3D12_BLEND_DESC& b, const DXGI_FORMAT* formats, UINT n);
+// A shader container's part (fourcc), or false.
+static bool container_part(const void* p, size_t n, const char* fourcc, const uint8_t** data, uint32_t* size) {
+    auto* b = static_cast<const uint8_t*>(p);
+    auto u32 = [&](size_t o) { uint32_t v = 0; if (o + 4 <= n) memcpy(&v, b + o, 4); return v; };
+    if (!p || n < 32 || memcmp(b, "DXBC", 4)) return false;
+    for (uint32_t i = 0, parts = u32(28); i < parts && i < 64; i++) {
+        size_t o = u32(32 + 4 * i);
+        if (o + 8 > n) break;
+        uint32_t s = u32(o + 4);
+        if (!memcmp(b + o, fourcc, 4) && o + 8 + s <= n) { *data = b + o + 8; *size = s; return true; }
+    }
+    return false;
+}
+// The optional features a shader declares it needs (its SFI0 part: D3D_SHADER_REQUIRES_* bits).
+static uint64_t container_features(const void* p, size_t n) {
+    const uint8_t* d;
+    uint32_t s;
+    uint64_t f = 0;
+    if (container_part(p, n, "SFI0", &d, &s) && s >= 8) memcpy(&f, d, 8);
+    return f;
+}
+// A shader container in a failure report: its shader model (DXIL part, program version
+// kind << 16 | major << 4 | minor) and the optional features it declares.
+static std::string describe_shader(const void* p, size_t n) {
+    if (!p || n < 32 || memcmp(p, "DXBC", 4)) return "not a DXBC/DXIL container";
+    std::string s = "DXBC";
+    char buf[96];
+    const uint8_t* d;
+    uint32_t size;
+    if (container_part(p, n, "DXIL", &d, &size) && size >= 4) {
+        uint32_t v;
+        memcpy(&v, d, 4);
+        static const char* kinds[] = {"ps", "vs", "gs", "hs", "ds", "cs", "lib", "rg", "is", "ah", "ch", "ms", "call", "mesh", "amp"};
+        unsigned k = v >> 16;
+        snprintf(buf, sizeof buf, "DXIL %s_%u_%u", k < 15 ? kinds[k] : "?", (v >> 4) & 0xF, v & 0xF);
+        s = buf;
+    }
+    snprintf(buf, sizeof buf, ", features %llx", (unsigned long long)container_features(p, n));
+    return s + buf;
+}
+// The optional shader features the device supports (CheckFeatureSupport). A feature the runtime
+// cannot report counts as unsupported.
+static uint64_t device_shader_features(ID3D12Device* d) {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS o{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS3 o3{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS6 o6{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS9 o9{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS11 o11{};
+    D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
+    d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof o);
+    d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof o1);
+    d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &o3, sizeof o3);
+    d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof o4);
+    d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof o5);
+    d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &o6, sizeof o6);
+    d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof o7);
+    d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, &o9, sizeof o9);
+    d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS11, &o11, sizeof o11);
+    if (FAILED(d->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof sm))) sm.HighestShaderModel = D3D_SHADER_MODEL_6_0;
+    uint64_t f = ~0ull;
+    auto need = [&](bool ok, uint64_t bits) { if (!ok) f &= ~bits; };
+    need(o.DoublePrecisionFloatShaderOps, D3D_SHADER_REQUIRES_DOUBLES);
+    need(o.PSSpecifiedStencilRefSupported, D3D_SHADER_REQUIRES_STENCIL_REF);
+    need(o.ConservativeRasterizationTier >= D3D12_CONSERVATIVE_RASTERIZATION_TIER_3, D3D_SHADER_REQUIRES_INNER_COVERAGE);
+    need(o.TypedUAVLoadAdditionalFormats, D3D_SHADER_REQUIRES_TYPED_UAV_LOAD_ADDITIONAL_FORMATS);
+    need(o.ROVsSupported, D3D_SHADER_REQUIRES_ROVS);
+    need(o1.WaveOps, D3D_SHADER_REQUIRES_WAVE_OPS);
+    need(o1.Int64ShaderOps, D3D_SHADER_REQUIRES_INT64_OPS);
+    need(o3.BarycentricsSupported, D3D_SHADER_REQUIRES_BARYCENTRICS);
+    need(o4.Native16BitShaderOpsSupported, D3D_SHADER_REQUIRES_NATIVE_16BIT_OPS);
+    need(o5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1, D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1);
+    need(o6.VariableShadingRateTier >= D3D12_VARIABLE_SHADING_RATE_TIER_2, D3D_SHADER_REQUIRES_SHADING_RATE);
+    need(o7.SamplerFeedbackTier != D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED, D3D_SHADER_REQUIRES_SAMPLER_FEEDBACK);
+    need(o9.AtomicInt64OnTypedResourceSupported, D3D_SHADER_REQUIRES_ATOMIC_INT64_ON_TYPED_RESOURCE);
+    need(o9.AtomicInt64OnGroupSharedSupported, D3D_SHADER_REQUIRES_ATOMIC_INT64_ON_GROUP_SHARED);
+    need(o9.DerivativesInMeshAndAmplificationShadersSupported, D3D_SHADER_REQUIRES_DERIVATIVES_IN_MESH_AND_AMPLIFICATION_SHADERS);
+    need(o.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3 && sm.HighestShaderModel >= D3D_SHADER_MODEL_6_6,
+         D3D_SHADER_REQUIRES_RESOURCE_DESCRIPTOR_HEAP_INDEXING | D3D_SHADER_REQUIRES_SAMPLER_DESCRIPTOR_HEAP_INDEXING);
+    need(o11.AtomicInt64OnDescriptorHeapResourceSupported, D3D_SHADER_REQUIRES_ATOMIC_INT64_ON_DESCRIPTOR_HEAP_RESOURCE);
+    return f;
+}
+static const struct { uint64_t bit; const char* name; } kShaderFeatures[] = {
+    {D3D_SHADER_REQUIRES_DOUBLES, "double-precision ops"},
+    {D3D_SHADER_REQUIRES_STENCIL_REF, "shader stencil reference"},
+    {D3D_SHADER_REQUIRES_INNER_COVERAGE, "inner coverage"},
+    {D3D_SHADER_REQUIRES_TYPED_UAV_LOAD_ADDITIONAL_FORMATS, "typed UAV loads of additional formats"},
+    {D3D_SHADER_REQUIRES_ROVS, "rasterizer-ordered views"},
+    {D3D_SHADER_REQUIRES_WAVE_OPS, "wave ops"},
+    {D3D_SHADER_REQUIRES_INT64_OPS, "64-bit integer ops"},
+    {D3D_SHADER_REQUIRES_BARYCENTRICS, "barycentrics"},
+    {D3D_SHADER_REQUIRES_NATIVE_16BIT_OPS, "native 16-bit shader ops"},
+    {D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1, "ray tracing tier 1.1 (inline ray queries)"},
+    {D3D_SHADER_REQUIRES_SHADING_RATE, "variable shading rate tier 2"},
+    {D3D_SHADER_REQUIRES_SAMPLER_FEEDBACK, "sampler feedback"},
+    {D3D_SHADER_REQUIRES_ATOMIC_INT64_ON_TYPED_RESOURCE, "64-bit atomics on typed resources"},
+    {D3D_SHADER_REQUIRES_ATOMIC_INT64_ON_GROUP_SHARED, "64-bit atomics on group-shared memory"},
+    {D3D_SHADER_REQUIRES_DERIVATIVES_IN_MESH_AND_AMPLIFICATION_SHADERS, "derivatives in mesh and amplification shaders"},
+    {D3D_SHADER_REQUIRES_RESOURCE_DESCRIPTOR_HEAP_INDEXING, "resource descriptor heap indexing"},
+    {D3D_SHADER_REQUIRES_SAMPLER_DESCRIPTOR_HEAP_INDEXING, "sampler descriptor heap indexing"},
+    {D3D_SHADER_REQUIRES_ATOMIC_INT64_ON_DESCRIPTOR_HEAP_RESOURCE, "64-bit atomics on descriptor-heap resources"},
+};
+// The features the shaders of a pipeline this thread failed to create need and the device lacks.
+static thread_local std::string t_missing;
+static void note_missing_features(PcObj dev, std::initializer_list<const D3D12_SHADER_BYTECODE*> stages) {
+    static const uint64_t have = device_shader_features(as<ID3D12Device>(dev));
+    uint64_t want = 0;
+    for (auto* bc : stages)
+        if (bc->pShaderBytecode) want |= container_features(bc->pShaderBytecode, bc->BytecodeLength);
+    t_missing.clear();
+    for (auto& f : kShaderFeatures)
+        if ((want & f.bit) && !(have & f.bit)) t_missing += (t_missing.empty() ? "" : ", ") + std::string(f.name);
+}
+const char* missing_host_features() { return t_missing.c_str(); }
+// Title DXIL that ends the process in the GPU driver's compiler. Besides stopping at a breakpoint
+// of its own (driver_break), a driver's compiler can fail fast, which nothing in the process can
+// catch: NVIDIA's does on one of the console BVH builder's shaders on Pascal. So the driver
+// compiles of a title's own DXIL (nothing translated) are journaled: they run one at a time, and
+// pso_<key>.inflight in the cache directory is written before the call and removed after it. A
+// marker an earlier run left names the pipeline that ended it: "dxil <key>" goes into
+// bad-pipelines.txt and the pipeline stays a placeholder from then on, like one the compiler gave
+// up on. XSL_DRIVER_GUARD=0 turns the journal off.
+static thread_local std::string t_note;   // why the last failed pipeline of this thread was not compiled
+const char* pso_failure_note() { return t_note.c_str(); }
+static bool driver_guard_on() {
+    static const bool on = [] { char b[4]; return !(GetEnvironmentVariableA("XSL_DRIVER_GUARD", b, 4) && b[0] == '0'); }();
+    return on && !rt_cache_dir().empty();
+}
+// A pipeline's name in bad-pipelines.txt: its translated shaders, or for the title's own DXIL
+// "dxil <pipeline key>" (kept in `own`, which is empty otherwise).
+static const char* driver_keys(uint64_t key, std::string& own) {
+    own.clear();
+    if (*translated_keys()) return translated_keys();
+    char b[32];
+    snprintf(b, sizeof b, "dxil %016llx", (unsigned long long)key);
+    own = b;
+    return own.c_str();
+}
+static void guard_recover() {   // the markers an earlier run left
+    static std::once_flag once;
+    std::call_once(once, [] {
+        bad_init();
+        const std::wstring dir = rt_cache_dir();
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((dir + L"pso_*.inflight").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return;
+        do {
+            unsigned long long key = 0;
+            if (swscanf(fd.cFileName, L"pso_%llx.inflight", &key) != 1) continue;
+            char line[32];
+            snprintf(line, sizeof line, "dxil %016llx", key);
+            {
+                std::lock_guard<std::mutex> g(g_bad_mu);
+                g_bad.insert(line);
+            }
+            if (g_bad_path[0])
+                if (FILE* f = _wfopen(g_bad_path, L"a")) { fprintf(f, "%s\n", line); fclose(f); }
+            DeleteFileW((dir + fd.cFileName).c_str());
+            XSL_WARN(CH, "the pipeline of %s was in the GPU driver's compiler when an earlier run ended: noted in %ls, a placeholder from now on", line, g_bad_path);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    });
+}
+// Whether the pipeline `keys` names stays a placeholder (the driver's compiler gave up on it, or
+// ended a run on it); the title's own DXIL (`own` not empty) is checked against the journal first.
+static bool driver_refuses(const char* keys, const std::string& own) {
+    if (!own.empty() && driver_guard_on()) guard_recover();
+    if (!driver_refused(keys)) return false;
+    t_note = "was given up on by the GPU driver's compiler in an earlier run";
+    return true;
+}
+// A driver compile of the title's own DXIL (`own` not empty), journaled; others run as they are.
+template <class Create>
+static HRESULT guarded_compile(uint64_t key, const std::string& own, Create create) {
+    if (own.empty() || !driver_guard_on()) return create();
+    static std::mutex mu;
+    std::lock_guard<std::mutex> g(mu);
+    wchar_t n[64];
+    swprintf(n, 64, L"pso_%016llx.inflight", (unsigned long long)key);
+    const std::wstring marker = rt_cache_dir() + n;
+    HANDLE f = CreateFileW(marker.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    HRESULT hr = create();
+    DeleteFileW(marker.c_str());
+    return hr;
+}
 HRESULT_T create_graphics_pso(PcObj dev, const void* desc, PcObj* out) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = *static_cast<const D3D12_GRAPHICS_PIPELINE_STATE_DESC*>(desc);
+    t_missing.clear();
+    t_note.clear();
     for (UINT i = 0; i < 8; i++)
         if (DXGI_FORMAT sf = stand_in(d.RTVFormats[i]); sf != DXGI_FORMAT_UNKNOWN) d.RTVFormats[i] = sf;
     if (DXGI_FORMAT sf = stand_in(d.DSVFormat); sf != DXGI_FORMAT_UNKNOWN) d.DSVFormat = sf;   // (the console's 16-bit depth with stencil)
@@ -3139,15 +3363,23 @@ HRESULT_T create_graphics_pso(PcObj dev, const void* desc, PcObj* out) {
         key = pso_hash(key, e.SemanticName, strlen(e.SemanticName));
         key = pso_hash(key, &e.SemanticIndex, sizeof e - offsetof(D3D12_INPUT_ELEMENT_DESC, SemanticIndex));
     }
-    if (driver_refused(translated_keys())) return E_FAIL;
-    DriverCall inDriver(translated_keys());
+    std::string own;
+    const char* keys = driver_keys(key, own);
+    if (driver_refuses(keys, own)) return E_FAIL;
+    DriverCall inDriver(keys);
     size_t translated = 0;
     for (auto* bc : {&d.VS, &d.PS, &d.DS, &d.HS, &d.GS}) translated += bc->BytecodeLength;
-    HRESULT hr = cached_pso(key, d.CachedPSO.pCachedBlob, d.CachedPSO.CachedBlobSizeInBytes, pso,
-                            [&] { return as<ID3D12Device>(dev)->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(pso)); }, translated >= heavy_pipeline_bytes());
+    HRESULT hr = guarded_compile(key, own, [&] {
+        return cached_pso(key, d.CachedPSO.pCachedBlob, d.CachedPSO.CachedBlobSizeInBytes, pso,
+                          [&] { return as<ID3D12Device>(dev)->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(pso)); }, translated >= heavy_pipeline_bytes());
+    });
     if (SUCCEEDED(hr) && *pso) { table_forget(*pso); for (auto* bc : {&d.VS, &d.PS, &d.DS, &d.HS, &d.GS}) table_note_stage(*pso, bc->pShaderBytecode, bc->BytecodeLength); }
     if (FAILED(hr) && compile_deferred()) return hr;
-    if (FAILED(hr)) { dump_debug_messages(); XSL_ERR(CH, "CreateGraphicsPipelineState failed %08lx", hr); }
+    if (FAILED(hr)) {
+        dump_debug_messages();
+        note_missing_features(dev, {&d.VS, &d.PS, &d.DS, &d.HS, &d.GS});
+        XSL_ERR(CH, "CreateGraphicsPipelineState failed %08lx%s%s", hr, t_missing.empty() ? "" : " (the GPU lacks ", t_missing.empty() ? "" : (t_missing + ")").c_str());
+    }
     if (SUCCEEDED(hr)) name_translated(*out);
     if (hr == DXGI_ERROR_DEVICE_REMOVED) report_device_removed(as<ID3D12Device>(dev));
     return hr;
@@ -3155,6 +3387,8 @@ HRESULT_T create_graphics_pso(PcObj dev, const void* desc, PcObj* out) {
 static void table_check_note(PcObj pso, const void* code, size_t size, bool compute = true);
 HRESULT_T create_compute_pso(PcObj dev, const void* desc, PcObj* out) {
     D3D12_COMPUTE_PIPELINE_STATE_DESC d = *static_cast<const D3D12_COMPUTE_PIPELINE_STATE_DESC*>(desc);
+    t_missing.clear();
+    t_note.clear();
     ShaderFix fx;
     fx.fix(d.CS, 0);
     // A console program that did not translate is never handed to the PC runtime: the GPU driver's
@@ -3168,10 +3402,14 @@ HRESULT_T create_compute_pso(PcObj dev, const void* desc, PcObj* out) {
     auto** pso = reinterpret_cast<ID3D12PipelineState**>(out);
     uint64_t key = pso_hash(pso_hash(1469598103934665603ull, "cs1", 3), d.CS.pShaderBytecode, d.CS.BytecodeLength);
     const ULONGLONG t0c = GetTickCount64();
-    if (driver_refused(translated_keys())) return E_FAIL;
-    DriverCall inDriver(translated_keys());
-    HRESULT hr = cached_pso(key, d.CachedPSO.pCachedBlob, d.CachedPSO.CachedBlobSizeInBytes, pso,
-                            [&] { return as<ID3D12Device>(dev)->CreateComputePipelineState(&d, IID_PPV_ARGS(pso)); }, d.CS.BytecodeLength >= heavy_pipeline_bytes());
+    std::string own;
+    const char* keys = driver_keys(key, own);
+    if (driver_refuses(keys, own)) return E_FAIL;
+    DriverCall inDriver(keys);
+    HRESULT hr = guarded_compile(key, own, [&] {
+        return cached_pso(key, d.CachedPSO.pCachedBlob, d.CachedPSO.CachedBlobSizeInBytes, pso,
+                          [&] { return as<ID3D12Device>(dev)->CreateComputePipelineState(&d, IID_PPV_ARGS(pso)); }, d.CS.BytecodeLength >= heavy_pipeline_bytes());
+    });
     if (FAILED(hr) && compile_deferred()) return hr;
     if (SUCCEEDED(hr)) table_check_note(*pso, d.CS.pShaderBytecode, d.CS.BytecodeLength);
     if (const ULONGLONG dt = GetTickCount64() - t0c; dt >= 5000) {
@@ -3180,7 +3418,10 @@ HRESULT_T create_compute_pso(PcObj dev, const void* desc, PcObj* out) {
     }
     if (FAILED(hr)) {
         dump_debug_messages();
-        XSL_ERR(CH, "CreateComputePipelineState failed %08lx (translated shaders: %s)", hr, translated_keys());
+        note_missing_features(dev, {&d.CS});
+        XSL_ERR(CH, "CreateComputePipelineState failed %08lx (translated shaders: %s; %s, %zu bytes%s%s)", hr, translated_keys(),
+                describe_shader(d.CS.pShaderBytecode, d.CS.BytecodeLength).c_str(), (size_t)d.CS.BytecodeLength,
+                t_missing.empty() ? "" : "; the GPU lacks ", t_missing.c_str());
         // What the PC runtime was given, for a pipeline that is not a translated console program:
         // the container's parts, and the container itself with XSL_DUMP_SHADERS.
         static volatile long shown = 0;
@@ -3280,12 +3521,22 @@ void trace_pso_stream(const void* stream, size_t size) {
             break;
         }
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1: {
-            n = sizeof(StreamSub<D3D12_DEPTH_STENCIL_DESC>);
+            n = t == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 ? sizeof(StreamSub<D3D12_DEPTH_STENCIL_DESC1>) : sizeof(StreamSub<D3D12_DEPTH_STENCIL_DESC>);
             auto& d = ((const StreamSub<D3D12_DEPTH_STENCIL_DESC>*)(p + o))->v;
             out += fmt(" depth(en %d write %d func %d stencil %d)", d.DepthEnable, d.DepthWriteMask, d.DepthFunc, d.StencilEnable);
             break;
         }
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT: n = sizeof(StreamSub<D3D12_INPUT_LAYOUT_DESC>); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT: {
+            n = sizeof(StreamSub<D3D12_INPUT_LAYOUT_DESC>);
+            auto& il = ((const StreamSub<D3D12_INPUT_LAYOUT_DESC>*)(p + o))->v;
+            out += " input(";
+            for (UINT i = 0; i < il.NumElements && il.pInputElementDescs; i++) {
+                auto& e = il.pInputElementDescs[i];
+                out += fmt("%s%s%u fmt %d slot %u off %u", i ? ", " : "", e.SemanticName ? e.SemanticName : "?", e.SemanticIndex, (int)e.Format, e.InputSlot, e.AlignedByteOffset);
+            }
+            out += ")";
+            break;
+        }
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE: n = sizeof(StreamSub<UINT>); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY: n = sizeof(StreamSub<UINT>); out += fmt(" topo %u", ((const StreamSub<UINT>*)(p + o))->v); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS: {
@@ -4161,12 +4412,32 @@ std::vector<TileCoord> resource_tiles(PcObj dev, PcObj res) {
     }
     return out;
 }
-HRESULT_T create_page_pool_heap(PcObj dev, uint64_t bytes, PcObj* out) {
+// Resource heap tier 1 (GPUs up to NVIDIA Pascal): a heap holds buffers, textures, or
+// render-target and depth textures, never two of these.
+bool heap_tier1(PcObj dev) {
+    static const bool t1 = [&] {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS o{};
+        if (FAILED(as<ID3D12Device>(dev)->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof o))) return false;
+        if (o.ResourceHeapTier < D3D12_RESOURCE_HEAP_TIER_2)
+            XSL_INFO(CH, "resource heap tier 1: buffers, textures and render-target/depth textures need heaps of their own");
+        return o.ResourceHeapTier < D3D12_RESOURCE_HEAP_TIER_2;
+    }();
+    return t1;
+}
+int heap_category(PcObj dev, PcObj res) {
+    if (!heap_tier1(dev)) return -1;
+    D3D12_RESOURCE_DESC d = as<ID3D12Resource>(res)->GetDesc();
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return 0;
+    return (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) ? 2 : 1;
+}
+HRESULT_T create_page_pool_heap(PcObj dev, uint64_t bytes, int category, PcObj* out) {
     D3D12_HEAP_DESC hd{};
     hd.SizeInBytes = bytes;
     hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
     hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    hd.Flags = D3D12_HEAP_FLAG_NONE;  // buffers and textures (resource heap tier 2)
+    static const D3D12_HEAP_FLAGS kOnly[] = {D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                                             D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES};
+    hd.Flags = category >= 0 && category < 3 ? kOnly[category] : D3D12_HEAP_FLAG_NONE;  // NONE: buffers and textures (tier 2)
     return logged(as<ID3D12Device>(dev)->CreateHeap(&hd, IID_PPV_ARGS(reinterpret_cast<ID3D12Heap**>(out))), "CreateHeap(page pool)");
 }
 void queue_map_tiles(PcObj q, PcObj res, uint32_t n, const TileCoord* tiles, PcObj heap, const uint32_t* heapPages) {

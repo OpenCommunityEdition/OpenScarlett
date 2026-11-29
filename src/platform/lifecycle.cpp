@@ -43,6 +43,7 @@ void install_into_title() {
         {"UnregisterAppConstrainedChangeNotification", (void*)Xsl_UnregisterAppConstrainedChangeNotification},
     };
     for (auto& e : table) patch_import(exe, "api-ms-win-core-psm-appnotify", e.fn, e.p);
+    install_cpu_compat();
     install_windowing(exe);
     install_host_redirects();
     install_net_trace(exe);

@@ -99,17 +99,18 @@ struct Res {
 
 const char* kDimName[8] = {"1D", "2D", "3D", "Cube", "1DArray", "2DArray", "2DMS", "2DMSArray"};
 
-// Does the program load through the heap base pointer it is given (a descriptor at a fixed place
-// of the title's view heap)? Read off the code alone, so that the cache key can ask too: the
+// Does the program load through the heap base pointer it is given (kind 5: a descriptor at a
+// fixed place of the title's view heap; kind 6: a sampler of the sampler heap, for root signatures
+// that index it directly)? Read off the code alone, so that the cache key can ask too: the
 // registers the pointer may be in (its argument's, as it arrives in either stage layout, and what
 // moves and additions copy it to), and a scalar load based on one of them.
-bool heap_table_loads(const Container& c) {
+bool heap_base_loads(const Container& c, uint32_t kind) {
     Meta m;
     if (!parse_meta(c, m)) return false;
     bool in[256] = {};
     bool any = false;
     for (auto& a : m.args)
-        if (a.kind == 5 && a.loc < 32) { in[a.loc] = in[a.loc + 8] = true; any = true; }
+        if (a.kind == kind && a.loc < 32) { in[a.loc] = in[a.loc + 8] = true; any = true; }
     if (!any) return false;
     const std::vector<uint32_t> code = c.code();
     for (size_t i = 0; i < code.size();) {
@@ -124,6 +125,7 @@ bool heap_table_loads(const Container& c) {
     }
     return false;
 }
+bool heap_table_loads(const Container& c) { return heap_base_loads(c, 5); }
 struct Translator {
     const Container& c;
     const RootSig& rs;
@@ -1117,6 +1119,19 @@ struct Translator {
             if (base.k == AV::Pc) {
                 AV so = in.soffset == src::kNull ? AV::cst(0) : sval_of(st, in.soffset);
                 for (unsigned k = 0; k < cnt; k++) v[k] = fmt("0x%xu", code_dword(base.b + in.offset_imm + so.a + 4 * k));
+            }
+            if (base.k == AV::Arg && base.a != kMemBlock) {
+                const UserArg* a = arg_at(base.a);
+                if (a && a->kind == 6) {
+                    // The sampler heap's base (a root signature that indexes the sampler heap
+                    // directly): a sampler at a byte offset from it, 16 bytes per descriptor on
+                    // the console. The heap-sampler path takes the sampler's index in the title's
+                    // heap from dword 0 (pointers are 0 in the generated code, so the register
+                    // holds what the code added to the base). These loads gave zeros: every such
+                    // sample used the heap's first sampler, and a title's text was missing.
+                    const std::string so = in.soffset == src::kNull ? std::string("0u") : rd(in.soffset, in);
+                    v[0] = fmt("((%s + %uu + %s) >> 4)", S(in.sbase).c_str(), uint32_t(in.offset_imm), so.c_str());
+                }
             }
             if (base.k == AV::Arg && base.a == kMemBlock) {
                 // Root constants in the memory-based argument block come from their constant buffer.
@@ -5083,6 +5098,8 @@ uint64_t translation_salt(const Container& c) {
     // 2026-11: programs that load through the heap base read the words of table and heap memory
     // (they got zeros: a title's world geometry read a meshlet count of zero everywhere).
     if (heapLoads) add("ptr-words-1");
+    // 2026-11: loads through the sampler heap's base give the sampler's index (they gave 0).
+    if (heap_base_loads(c, 6)) add("sampler-heap-1");
     // 2026-11: 16-bit vertex and mesh outputs are unpacked into the registers their records name
     // (they went out as 16-bit patterns, and a packed pair's later registers into the wrong ones).
     Meta m;

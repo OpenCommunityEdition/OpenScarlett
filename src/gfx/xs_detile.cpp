@@ -579,7 +579,14 @@ void detile_flush(PcObj pcDevice, PcObj pcQueue) {
                 Entry& e = it->second;
                 // (Mapped copies upload at their unmap. A texture larger than the whole budget is
                 // checked when nothing else was this time, else it would never be: font atlases.)
-                if (e.done && e.size && (e.size <= budget || budget == kCheckBudget) && !e.mapped) {
+                if (e.done && e.size && !e.mapped) {
+                    // A texture larger than what is left of the budget waits for the next
+                    // submission, whose scan begins with it. Passing over it instead left it
+                    // unchecked for good when the scan came round to it at the same point of the
+                    // budget every time (a title with few textures: each submission checked all
+                    // of them in the same order, and a 1 MB font texture behind a 4 MB one was
+                    // never checked again after its first upload).
+                    if (e.size > budget && budget != kCheckBudget) break;
                     budget -= std::min(budget, e.size);
                     uint64_t now = 0;
                     if (!content_hash_guarded(source_of(e.va), e.size, &now)) { if (!e.pending) e.size = 0; }   // the title released the memory: stop checking

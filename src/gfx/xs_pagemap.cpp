@@ -12,7 +12,9 @@
 //     page belongs to (aliasing resources all see it).
 // Contents follow PC tiling, not the console's, which is fine for GPU-only memory: the title reads
 // and writes these pages only through the resources. Mappings made before a resource is placed are
-// remembered per page and applied when it appears.
+// remembered per page and applied when it appears. On a GPU of resource heap tier 1 a pool gets a
+// heap per category of resource mapping it (buffers, textures, render-target/depth textures), so a
+// page mapped into resources of two categories is two pages there.
 #include <map>
 #include <mutex>
 #include <set>
@@ -29,33 +31,47 @@ constexpr uint64_t kPage = 64 * 1024;
 struct Pool {
     uint64_t va;
     uint32_t pages;
-    mutable PcObj heap;   // made when a tile is first mapped to the pool (pool_heap)
     PcObj dev;
+    // Its PC heaps, made when a tile is first mapped to the pool (pool_heap): a pool is as large as
+    // 4 GB, and only resources placed on reserved address space use it. [0]: the heap of all its
+    // pages (resource heap tier 2). On tier 1, where buffers, textures and render-target/depth
+    // textures cannot share a heap, [1 + category] for each category whose resources map its pages
+    // (pages are not shared across them).
+    mutable PcObj heaps[4] = {};
+    mutable bool failed[4] = {};
 };
 struct Placed {
     uint64_t va, extent;
     PcObj res;  // owned by the resource object
     std::vector<pc::TileCoord> tiles;
+    int category;  // pc::heap_category
 };
+// The PC heap a placed resource's tiles take a pool's pages from (null: none could be made). It is
+// as large as the pool (4 GB in one title, and write-combined memory of the process on at least one
+// driver) and only resources placed on reserved address space use it; a title whose placed
+// textures are all filled from its own memory never does. So it is made when the first tile is
+// mapped to it. Called with g_mu held.
+PcObj pool_heap(const Pool* pool, int category) {
+    static const char* const kWhat[] = {"pages", "buffers", "textures", "render-target and depth textures"};
+    int i = category + 1;
+    if (pool->heaps[i] || pool->failed[i]) return pool->heaps[i];
+    if (FAILED(pc::create_page_pool_heap(pool->dev, (uint64_t)pool->pages * kPage, category, &pool->heaps[i]))) {
+        pool->failed[i] = true;
+        pool->heaps[i] = nullptr;
+        XSL_WARN(CH, "page pool %llx: no PC heap of %u pages for its %s; their pages stay unmapped", (unsigned long long)pool->va, pool->pages, kWhat[i]);
+        return nullptr;
+    }
+    static volatile long n = 0;
+    if (InterlockedIncrement(&n) <= 6)
+        XSL_INFO(CH, "page pool %llx: a PC heap (%llu MB) for its %s is made now, for the first resource on reserved address space that maps its pages%s",
+                 (unsigned long long)pool->va, (unsigned long long)((uint64_t)pool->pages * kPage >> 20), kWhat[i], category >= 0 ? " (resource heap tier 1)" : "");
+    return pool->heaps[i];
+}
 struct PageMap {
     const Pool* pool;  // null: unmapped
     uint32_t index;
 };
 std::mutex g_mu;
-// The PC heap of a pool. It is as large as the pool (4 GB in one title, and write-combined memory
-// of the process on at least one driver) and only resources placed on reserved address space use
-// it; a title whose placed textures are all filled from its own memory never does. So it is made
-// when the first tile is mapped to it.
-PcObj pool_heap(const Pool* pool) {
-    static std::mutex mu;
-    std::lock_guard<std::mutex> g(mu);
-    if (!pool->heap) {
-        if (FAILED(pc::create_page_pool_heap(pool->dev, (uint64_t)pool->pages * kPage, &pool->heap))) pool->heap = nullptr;
-        else XSL_INFO(CH, "page pool %llx: its PC heap (%llu MB) is made now, for the first resource on reserved address space that maps its pages", (unsigned long long)pool->va,
-                      (unsigned long long)((uint64_t)pool->pages * kPage >> 20));
-    }
-    return pool->heap;
-}
 std::map<uint64_t, Pool*> g_pools;       // pool VA -> pool
 std::vector<PcObj> g_retired_heaps;      // unregistered pools stay alive while tiles may map them
 std::map<uint64_t, Placed*> g_placed;    // placed VA -> resource
@@ -96,7 +112,7 @@ uint64_t reservation_extent(uint64_t va) {
 struct Pending {
     std::vector<pc::TileCoord> mapped, unmapped;
     std::vector<uint32_t> heapPages;
-    const Pool* pool = nullptr;
+    PcObj heap = nullptr;
 };
 
 void apply_page(std::map<Placed*, Pending>& out, uint64_t pageVa, const PageMap& m, uint32_t tilesPerPage) {
@@ -107,12 +123,14 @@ void apply_page(std::map<Placed*, Pending>& out, uint64_t pageVa, const PageMap&
         if (pageVa - p->va >= g_max_extent) break;  // nothing at or below this address reaches the page
         if (pageVa >= p->va + p->extent) continue;
         uint64_t first = (pageVa - p->va) / kPage;
+        PcObj heap = m.pool ? pool_heap(m.pool, p->category) : nullptr;
+        if (m.pool && !heap) continue;
         auto& pend = out[p];
         for (uint32_t k = 0; k < tilesPerPage; k++) {
             uint64_t t = first + k;
             if (t >= p->tiles.size()) break;
             if (m.pool) {
-                pend.pool = m.pool;
+                pend.heap = heap;
                 pend.mapped.push_back(p->tiles[t]);
                 pend.heapPages.push_back(m.index * tilesPerPage + k);
             } else {
@@ -125,7 +143,7 @@ void apply_page(std::map<Placed*, Pending>& out, uint64_t pageVa, const PageMap&
 void flush(PcObj queue, std::map<Placed*, Pending>& pending) {
     for (auto& [p, pend] : pending) {
         if (!pend.mapped.empty())
-            if (PcObj heap = pool_heap(pend.pool)) pc::queue_map_tiles(queue, p->res, (uint32_t)pend.mapped.size(), pend.mapped.data(), heap, pend.heapPages.data());
+            pc::queue_map_tiles(queue, p->res, (uint32_t)pend.mapped.size(), pend.mapped.data(), pend.heap, pend.heapPages.data());
         if (!pend.unmapped.empty()) pc::queue_map_tiles(queue, p->res, (uint32_t)pend.unmapped.size(), pend.unmapped.data(), nullptr, nullptr);
     }
 }
@@ -179,7 +197,7 @@ const Pool* find_pool(uint64_t va, UINT pageCount) {
 
 HRESULT D3DAPI D_RegisterPagePoolX(ID3D12Device* d, D3D12_GPU_VIRTUAL_ADDRESS va, UINT pageCount, HANDLE* out) {
     if (!out || !pageCount) return E_INVALIDARG;
-    auto* pool = new Pool{va, pageCount, nullptr, dev_extra(d)->pcDevice};
+    auto* pool = new Pool{va, pageCount, dev_extra(d)->pcDevice};
     std::lock_guard<std::mutex> g(g_mu);
     g_pools[va] = pool;
     static volatile long n = 0;
@@ -200,7 +218,8 @@ HRESULT D3DAPI D_UnregisterPagePoolX(ID3D12Device*, HANDLE h) {
     std::lock_guard<std::mutex> g(g_mu);
     for (auto it = g_pools.begin(); it != g_pools.end(); ++it) {
         if ((HANDLE)it->second != h) continue;
-        if (it->second->heap) g_retired_heaps.push_back(it->second->heap);
+        for (PcObj h : it->second->heaps)
+            if (h) g_retired_heaps.push_back(h);
         for (auto p = g_pages.begin(); p != g_pages.end();) p = p->second.pool == it->second ? g_pages.erase(p) : std::next(p);
         delete it->second;
         g_pools.erase(it);
@@ -458,7 +477,7 @@ HRESULT D3DAPI D_CreatePlacedResourceX(ID3D12Device* d, D3D12_GPU_VIRTUAL_ADDRES
     HRESULT hr = pc::create_reserved_resource(de->pcDevice, desc, st, cv, &r);
     if (FAILED(hr)) return hr;
     detile_note_desc(r, desc, pc::pc_state_of(st));   // should the title map it
-    auto* p = new Placed{va, knownExtent ? knownExtent : reservation_extent(va), r, pc::resource_tiles(de->pcDevice, r)};
+    auto* p = new Placed{va, knownExtent ? knownExtent : reservation_extent(va), r, pc::resource_tiles(de->pcDevice, r), pc::heap_category(de->pcDevice, r)};
     if (!p->extent || p->extent > p->tiles.size() * kPage) p->extent = p->tiles.size() * kPage;   // what the resource covers
     if (p->tiles.size() * kPage > p->extent) {
         static volatile long n = 0;
@@ -472,7 +491,7 @@ HRESULT D3DAPI D_CreatePlacedResourceX(ID3D12Device* d, D3D12_GPU_VIRTUAL_ADDRES
     if (isBuffer) pc::gm_register(r, va, desc->Width, 0);   // addresses in it name this buffer
     // Register, and apply pages the title mapped at this address before placing the resource
     // (grouped by pool: UpdateTileMappings takes one heap per call).
-    std::map<const Pool*, Pending> byPool;
+    std::map<PcObj, Pending> byHeap;
     {
         std::lock_guard<std::mutex> g(g_mu);
         g_placed.insert({va, p});
@@ -480,14 +499,16 @@ HRESULT D3DAPI D_CreatePlacedResourceX(ID3D12Device* d, D3D12_GPU_VIRTUAL_ADDRES
         for (auto it = g_pages.lower_bound(va); it != g_pages.end() && it->first < va + p->extent; ++it) {
             uint64_t t = (it->first - va) / kPage;
             if (t >= p->tiles.size()) break;
-            auto& bp = byPool[it->second.pool];
+            PcObj heap = pool_heap(it->second.pool, p->category);
+            if (!heap) continue;
+            auto& bp = byHeap[heap];
             bp.mapped.push_back(p->tiles[t]);
             bp.heapPages.push_back(it->second.index);
         }
     }
     PcObj queue = de->pcQueue;
-    for (auto& [pool, bp] : byPool)
-        if (PcObj heap = queue ? pool_heap(pool) : nullptr) pc::queue_map_tiles(queue, p->res, (uint32_t)bp.mapped.size(), bp.mapped.data(), heap, bp.heapPages.data());
+    for (auto& [heap, bp] : byHeap)
+        if (queue) pc::queue_map_tiles(queue, p->res, (uint32_t)bp.mapped.size(), bp.mapped.data(), heap, bp.heapPages.data());
     return S_OK;
 }
 

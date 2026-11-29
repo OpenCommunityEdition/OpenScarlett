@@ -70,7 +70,12 @@ HRESULT_T create_heap(PcObj dev, const void* desc, PcObj* out);
 struct TileCoord { uint32_t x, y, z, subresource; };
 HRESULT_T create_reserved_resource(PcObj dev, const void* desc, uint32_t state, const void* clear, PcObj* out);
 std::vector<TileCoord> resource_tiles(PcObj dev, PcObj res);  // every 64 KB tile, in a fixed linear order
-HRESULT_T create_page_pool_heap(PcObj dev, uint64_t bytes, PcObj* out);
+// The heap category a resource's tiles must come from on a GPU of resource heap tier 1, which
+// keeps them apart: 0 buffers, 1 textures, 2 render-target/depth textures; -1 on tier 2 (one heap
+// holds all).
+int heap_category(PcObj dev, PcObj res);
+bool heap_tier1(PcObj dev);
+HRESULT_T create_page_pool_heap(PcObj dev, uint64_t bytes, int category, PcObj* out);   // category as above
 // Map tiles[i] of `res` to page heapPages[i] of `heap`, or unmap them all when heap is null.
 void queue_map_tiles(PcObj queue, PcObj res, uint32_t n, const TileCoord* tiles, PcObj heap, const uint32_t* heapPages);
 HRESULT_T create_placed_resource(PcObj dev, PcObj heap, uint64_t offset, const void* desc, uint32_t state,
@@ -319,6 +324,16 @@ bool compile_deferred();
 bool deferring();                 // defer_compiles(true) is in effect on this thread
 void defer_now();                 // the pipeline being built is one to build elsewhere (compile_deferred() becomes true)
 size_t heavy_pipeline_bytes();    // translated shader bytes from which the driver's compile counts as long (XSL_PSO_HEAVY_KB, default 256)
+// The optional shader features (named) that the shaders of the last graphics or compute pipeline
+// this thread failed to create need and the device lacks; "" when none or it did not fail.
+const char* missing_host_features();
+// Why the last pipeline this thread failed to create was not handed to the driver ("" if it was):
+// the GPU driver's compiler gave up on it or ended a run on it (bad-pipelines.txt).
+const char* pso_failure_note();
+// A container of a shader container's root signature alone (its RTS0 part, in a container of its
+// own: the form of a serialized root signature), when the shader container holds more than that;
+// free it with free_container.
+bool root_signature_container(const void* in, size_t inSize, void** out, size_t* outSize);
 void free_container(void* p);
 // Rectangle lists (rect_gs.cpp): a geometry shader that turns each three-vertex rectangle of the
 // console vertex shader `vs` (its container, as the title gave it) into a four-vertex strip. The

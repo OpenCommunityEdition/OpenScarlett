@@ -13,6 +13,7 @@
 #include <XSystem.h>
 #include <XThread.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -203,6 +204,35 @@ HRESULT M_XPackageFindChunkAvailability(void*, const char*, uint32_t, XPackageCh
     return S_OK;
 }
 
+// Installed packages: a dumped title is the title's own package and nothing else, so a Game
+// enumeration reports that package (in every scope) and a Content or PublisherContent one
+// (downloadable content) reports none.
+HRESULT M_XPackageEnumeratePackages(void*, XPackageKind kind, XPackageEnumerationScope scope, void* context,
+                                    XPackageEnumerationCallback* callback) {
+    if (!callback) return E_INVALIDARG;
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        XSL_INFO(CH, "XPackageEnumeratePackages(kind %u, scope %u): %s", (unsigned)kind, (unsigned)scope,
+                 kind == XPackageKind::Game ? "the title's own package" : "no content packages");
+    }
+    if (kind != XPackageKind::Game) return S_OK;
+    static const std::string title_id = [] {
+        char b[9];
+        snprintf(b, sizeof b, "%08X", identity().titleId);
+        return std::string(b);
+    }();
+    XPackageDetails d{};
+    d.packageIdentifier = identity().packageId.c_str();
+    d.version.major = 1;  // the identifier's version, 1.0.0.0
+    d.kind = XPackageKind::Game;
+    d.displayName = d.description = d.publisher = d.storeId = "";
+    d.index = 0;
+    d.count = 1;
+    d.titleId = title_id.c_str();
+    callback(context, &d);
+    return S_OK;
+}
+
 // Installation monitors: the package is fully installed, so progress is complete from the start
 // and never changes (registered callbacks are kept but have nothing to report).
 struct Monitor {
@@ -296,6 +326,7 @@ XSL_RT_REGISTER(XNetworkingGetConnectivityHint, &M_XNetworkingGetConnectivityHin
 XSL_RT_REGISTER(XDisplayTryEnableHdrMode, &M_XDisplayTryEnableHdrMode);
 XSL_RT_REGISTER(XPackageEnumerateChunkAvailability, &M_XPackageEnumerateChunkAvailability);
 XSL_RT_REGISTER(XPackageFindChunkAvailability, &M_XPackageFindChunkAvailability);
+XSL_RT_REGISTER(XPackageEnumeratePackages, &M_XPackageEnumeratePackages);
 XSL_RT_REGISTER(XGameUiShowMessageDialogAsync, &M_XGameUiShowMessageDialogAsync);
 XSL_RT_REGISTER(XGameUiShowMessageDialogResult, &M_XGameUiShowMessageDialogResult);
 XSL_RT_REGISTER(XErrorSetCallback, &M_XErrorSetCallback);

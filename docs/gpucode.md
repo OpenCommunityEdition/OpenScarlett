@@ -46,8 +46,8 @@ Shaders that cannot be translated yet make their pipeline a placeholder (its wor
 | `XSL_NATIVE_SHADERS=0/1` | Never translate / translate every shader that has precompiled code (A/B testing) |
 | `XSL_NATIVE_STAGES=CS,PS,...` | Translate only these stages |
 | `XSL_SHADER_CACHE=<dir>` | Cache directory (default `%LOCALAPPDATA%\OpenScarlett\shadercache`) |
-| `XSL_DUMP_SHADERS=<dir>` | Save each translated container and its HLSL |
-| `XSL_PLACEHOLDER_PSO=0` | Fail pipelines with untranslated shaders instead of using a placeholder |
+| `XSL_DUMP_SHADERS=<dir>` | Save each translated container and its HLSL, and the container of each shader whose compile is put off (for `xsl-warm` before the next run) |
+| `XSL_PLACEHOLDER_PSO=0` | Fail pipelines the PC runtime does not create (untranslated or rejected shaders, shaders needing features the GPU lacks) instead of using a placeholder |
 | `XSL_LOOP_GUARD=<n>` | Dispatcher steps after which an invocation stops (runaway loops; default 4096, 4M in shaders with barriers) |
 | `XSL_SKIP_SHADERS=<keys>` | Treat these shaders as untranslatable (placeholder pipelines; for bisecting GPU hangs) |
 | `XSL_FIXED_FPS=<n>` | Deterministic time (QueryPerformanceCounter advances 1/n s per present), for frame comparisons |
@@ -58,6 +58,7 @@ Shaders that cannot be translated yet make their pipeline a placeholder (its wor
 | `XSL_RT_STATS=<present>`, `XSL_PLANE_OPS=<present>` | Without `XSL_TRACE_WRITERS=1`, writer tracing runs only for the 30 presents before that one |
 | `XSL_GPU_PROFILE=<present>` / `slow` | GPU time per pipeline (draws, dispatches, indirect executes) of the frame before that present; `slow`: the frame after the first present over 250 ms |
 | `XSL_INDIRECT_GUARD=0` | Execute indirect arguments as they are (by default dispatches over 65535 groups and draws of 2^28+ items become empty) |
+| `XSL_DRIVER_GUARD=0` | Do not journal compiles of the title's own DXIL (by default a pipeline whose compile ended a run in the driver is noted as `dxil <key>` in `bad-pipelines.txt` beside the pipeline cache and not compiled again) |
 | `XSL_DUMP_FAILED_PSO=<dir>` | Save the shaders of pipeline streams the PC runtime rejects |
 | `XSL_MF_GPU=0` | Refuse Media Foundation a D3D12 device (no GPU video decoding) |
 | `XSL_COMPUTE_AS_DIRECT=0` | Keep PC compute queues for console compute queues (default: direct queues) |

@@ -83,7 +83,11 @@ zlib, BCPack, zlib+BCPack; error records; cancellation; fence signals) — all p
   descriptor). Title CPU handles therefore point into layer-owned, console-layout descriptor memory:
   layer-created views are tags naming immutable PC records, inline Xbox CBVs are decoded, and dirty
   slots (write watch) are synced to PC descriptors before each `ExecuteCommandLists`
-  (`XSL_SHADOW_DESCRIPTORS=0` disables). The `_nodebug` sample builds exercise it.
+  (`XSL_SHADOW_DESCRIPTORS=0` disables). The `_nodebug` sample builds exercise it. CPU-only view heaps
+  get console-layout slots as well: retail titles copy descriptors out of them inline, and a driver's
+  CPU handles need not be addresses (NVIDIA's for such heaps are small integers, which a title reads
+  through and faults). The layer's CPU-only mirror of the view slots is made of heaps of 2^19
+  descriptors: one heap of 1.2 million is created on Pascal, but copies past 2^20 fault in the driver.
 - **Barrier states**: console drivers tolerate a `StateBefore` that is not the resource's state (the
   samples' `Present()` after a compute pass). Within one command list the layer starts such a
   transition from the state the previous transition left (`XSL_BARRIER_FIX=0` disables).
@@ -136,3 +140,18 @@ zlib, BCPack, zlib+BCPack; error records; cancellation; fence signals) — all p
   titles using unified (host) memory did not complete on this host.
 - **Captures**: `XSL_CAPTURE` captures the displayed buffer (opaque pixels);
   `XSL_CAPTURE_SOURCE=plane` captures the title's raw plane.
+- **Host CPUs older than the console's** (Zen 2): titles use CLWB (cache-line write-back) without checking
+  for it; Zen 1/Zen+ and older Intel CPUs lack it and the title stops with an illegal instruction. On such a
+  host each CLWB is rewritten at its first execution as CLFLUSHOPT (or CLFLUSH), which also writes the line
+  back (`src/platform/cpu_compat.cpp`).
+- **Resource heap tier 1** (GPUs up to NVIDIA Pascal): a heap holds buffers, textures or render-target/depth
+  textures, not two of these. A console page pool becomes one PC heap per category of resource that maps its
+  pages, made at the first such mapping (a page mapped into two categories is two pages on such a GPU).
+- **GPUs without DirectX 12 Ultimate features**: console titles ship DXIL (Microsoft's console BVH builder,
+  for one) that needs optional shader features such as native 16-bit ops; a GPU without them (Pascal) cannot
+  create those pipelines, and the driver may fail to compile others. On the console a pipeline is always
+  created, so titles treat a failure as fatal: such pipelines get placeholders (their work is skipped), and
+  the log names the features the GPU lacks. One of them ends the process inside NVIDIA's compiler on Pascal
+  (a fail-fast nothing can catch): compiles of a title's own DXIL run one at a time and are journaled, so
+  the pipeline that ended a run joins those the compiler gave up on (`bad-pipelines.txt`) and gets a
+  placeholder in later runs.

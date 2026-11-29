@@ -204,7 +204,10 @@ void* console_memory_of(PcObj pcResource);     // the XMemAlloc memory a committ
 void console_memory_release(PcObj pcResource);   // XMemAlloc memory a committed resource held (see xs_device.cpp)   // slots whose bytes live in title memory
 void desc_view_detach(uint32_t first);
 uint64_t desc_rtv_dsv_heap(Device* dev, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t count);
-void desc_rtv_dsv_heap_free(uint64_t base);
+void desc_rtv_dsv_heap_free(uint64_t base);   // also frees a stage heap (desc_stage_heap)
+// Console-layout slots for a CPU-only CBV/SRV/UAV heap whose PC heap starts at pcStart: their base
+// (the title's CPU handles), or 0 (shadowing off).
+uint64_t desc_stage_heap(Device* dev, uint64_t pcStart, uint32_t count, uint32_t pcInc);
 uint32_t desc_increment(D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_t pcInc);
 uint64_t desc_begin_write(uint64_t h, D3D12_DESCRIPTOR_HEAP_TYPE type, DescTag* tag);  // PC handle to write, or 0
 void desc_commit(uint64_t h, D3D12_DESCRIPTOR_HEAP_TYPE type, const DescTag& tag);
