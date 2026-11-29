@@ -330,6 +330,10 @@ const char* missing_host_features();
 // Why the last pipeline this thread failed to create was not handed to the driver ("" if it was):
 // the GPU driver's compiler gave up on it or ended a run on it (bad-pipelines.txt).
 const char* pso_failure_note();
+// A container of a shader container's root signature alone (its RTS0 part, in a container of its
+// own: the form of a serialized root signature), when the shader container holds more than that;
+// free it with free_container.
+bool root_signature_container(const void* in, size_t inSize, void** out, size_t* outSize);
 void free_container(void* p);
 // Rectangle lists (rect_gs.cpp): a geometry shader that turns each three-vertex rectangle of the
 // console vertex shader `vs` (its container, as the title gave it) into a four-vertex strip. The

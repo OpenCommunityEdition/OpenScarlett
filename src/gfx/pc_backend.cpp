@@ -2980,7 +2980,11 @@ HRESULT_T create_root_signature(PcObj dev, const void* blob, size_t size, PcObj*
 HRESULT_T create_root_signature_ex(PcObj dev, const void* blob, size_t size, PcObj* out, bool heaps) {
     void* clean = nullptr;
     size_t cleanSize = 0;
-    bool owned = sanitize_container(blob, size, &clean, &cleanSize);
+    // A shader container gives the root signature its RTS0 part holds; its program plays no part
+    // (a translated program carries the same RTS0), so it is left out. Translating it here made a
+    // title that creates root signatures from its upscaler's shaders wait on its render thread for
+    // their translations (megabytes of HLSL with a cold cache), long enough for its watchdog.
+    bool owned = root_signature_container(blob, size, &clean, &cleanSize) || sanitize_container(blob, size, &clean, &cleanSize);
     const void* use = owned ? clean : blob;
     size_t useSize = owned ? cleanSize : size;
     std::vector<uint8_t> ext;
