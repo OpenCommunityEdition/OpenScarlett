@@ -46,7 +46,7 @@ Shaders that cannot be translated yet make their pipeline a placeholder (its wor
 | `XSL_NATIVE_SHADERS=0/1` | Never translate / translate every shader that has precompiled code (A/B testing) |
 | `XSL_NATIVE_STAGES=CS,PS,...` | Translate only these stages |
 | `XSL_SHADER_CACHE=<dir>` | Cache directory (default `%LOCALAPPDATA%\OpenScarlett\shadercache`) |
-| `XSL_DUMP_SHADERS=<dir>` | Save each translated container and its HLSL |
+| `XSL_DUMP_SHADERS=<dir>` | Save each translated container and its HLSL, and the container of each shader whose compile is put off (for `xsl-warm` before the next run) |
 | `XSL_PLACEHOLDER_PSO=0` | Fail pipelines the PC runtime does not create (untranslated or rejected shaders, shaders needing features the GPU lacks) instead of using a placeholder |
 | `XSL_LOOP_GUARD=<n>` | Dispatcher steps after which an invocation stops (runaway loops; default 4096, 4M in shaders with barriers) |
 | `XSL_SKIP_SHADERS=<keys>` | Treat these shaders as untranslatable (placeholder pipelines; for bisecting GPU hangs) |
