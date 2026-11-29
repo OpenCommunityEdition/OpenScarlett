@@ -179,6 +179,10 @@ HRESULT D3DAPI D_CreateDescriptorHeap(ID3D12Device* d, const D3D12_DESCRIPTOR_HE
     PcObj h = nullptr;
     HRESULT hr = pc::create_descriptor_heap(DPC(d), desc, &h);
     if (FAILED(hr)) return hr;
+    // CPU-only view heaps: console-layout slots too (titles read descriptors through these handles).
+    if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && !(desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
+        if (uint64_t slots = desc_stage_heap(DEV(d), pc::heap_cpu_start(h), desc->NumDescriptors, pc::descriptor_increment(DPC(d), desc->Type)))
+            return make_rtv_dsv_shadow_heap(DEV(d), h, desc, slots, riid, out);
     if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)   // staging heap: payloads of its views (never freed: small)
         desc_staging_heap(pc::heap_cpu_start(h), desc->NumDescriptors, pc::descriptor_increment(DPC(d), desc->Type), true);
     if (desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV)

@@ -11,7 +11,8 @@
 //
 // - Shadow memory: CBV/SRV/UAV handles point into one write-watched array of 32-byte console slots
 //   that parallels the global shader-visible heap (xs_objects.cpp); RTV/DSV handles point into
-//   per-heap arrays of 112/128-byte slots. Samplers are never inlined and keep PC handles.
+//   per-heap arrays of 112/128-byte slots, and those of CPU-only CBV/SRV/UAV heaps into per-heap
+//   arrays of 32-byte slots ("stage slots", below). Samplers are never inlined and keep PC handles.
 // - Records: a descriptor the layer creates (Create*View) goes into an immutable PC "record" in a
 //   ring of non-shader-visible descriptors; its slot holds a tag naming the record. Inline copies
 //   move tags verbatim, so the copy still names the right descriptor.
@@ -134,9 +135,38 @@ uint32_t g_pcInc = 0;
 // CPU-only mirror of the global view heap: slot i's current PC descriptor, the source for
 // descriptor copies and clears (shader-visible heaps cannot be copied from), independent of the
 // record ring (records of long-lived views are recycled while their slots are still copied).
-PcObj g_mirror = nullptr;
-uint64_t g_mirrorCpu = 0;
+// It is made of heaps of kMirrorChunk descriptors: a driver may create a larger CPU-only heap and
+// still not reach past 2^20 descriptors with its handles (NVIDIA's, on Pascal: copies past that
+// read a null pointer in the driver).
+constexpr uint32_t kMirrorChunk = 1u << 19;
+std::vector<PcObj> g_mirror;
+std::vector<uint64_t> g_mirrorCpu;
 std::vector<ShadowHeap> g_rtvDsv;  // per RTV/DSV heap shadow arrays
+// CPU-only (staging) view heaps in console layout. Retail titles read these heaps' descriptors
+// through their CPU handles as well (the inlined CopyDescriptorsSimple copies 32-byte slots out of
+// them into shader-visible tables), and a driver's CPU handles need not be addresses at all:
+// NVIDIA's for such heaps are small integers. So their handles point into slots of the layer's,
+// laid out like view slots (payload, then tag). Each slot's PC descriptor is also kept in a PC
+// heap of the same size (the source of copies while the slot is not rewritten), and its tag names
+// that slot as well as its record ("stage index" in the tag's type, above its two type bits), so a
+// copied tag still resolves once its record was recycled.
+struct StageHeap { uint8_t* base; uint32_t count; uint64_t pcStart; uint32_t pcInc, first; };
+std::vector<StageHeap> g_stageHeaps;   // under g_mu
+uint32_t g_stageNext = 0;              // stage indices handed out: [first, first + count) per heap
+const StageHeap* stage_heap(uint64_t h, uint32_t* j) {
+    for (auto& s : g_stageHeaps)
+        if (h >= (uint64_t)s.base && h < (uint64_t)s.base + (uint64_t)s.count * kViewSlot) {
+            *j = (uint32_t)((h - (uint64_t)s.base) / kViewSlot);
+            return &s;
+        }
+    return nullptr;
+}
+uint64_t stage_pc(const StageHeap& s, uint32_t j) { return s.pcStart + (uint64_t)j * s.pcInc; }
+bool stage_pc_of_index(uint32_t index, uint64_t* pc) {
+    for (auto& s : g_stageHeaps)
+        if (index - s.first < s.count) { *pc = stage_pc(s, index - s.first); return true; }
+    return false;
+}
 
 bool enabled() {
     static bool on = [] { char b[4]; return !(GetEnvironmentVariableA("XSL_SHADOW_DESCRIPTORS", b, 4) && b[0] == '0'); }();
@@ -181,9 +211,13 @@ bool ensure(Device* dev) {
     g_view = (uint8_t*)VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
     if (!g_view) { XSL_ERR(CH, "descriptor shadow: VirtualAlloc(MEM_WRITE_WATCH) failed (%lu)", GetLastError()); return false; }
     g_snapshot.assign(bytes, 0);
-    D3D12_DESCRIPTOR_HEAP_DESC md{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, g_viewCount, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};   // CPU-only: may exceed the PC limit
-    if (FAILED(pc::create_descriptor_heap(pcdev, &md, &g_mirror))) { XSL_ERR(CH, "descriptor mirror heap (%u) failed", g_viewCount); return false; }
-    g_mirrorCpu = pc::heap_cpu_start(g_mirror);
+    for (uint32_t first = 0; first < g_viewCount; first += kMirrorChunk) {   // CPU-only: together they may exceed the PC limit
+        D3D12_DESCRIPTOR_HEAP_DESC md{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, std::min(kMirrorChunk, g_viewCount - first), D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+        PcObj m = nullptr;
+        if (FAILED(pc::create_descriptor_heap(pcdev, &md, &m))) { XSL_ERR(CH, "descriptor mirror heap (%u of %u) failed", md.NumDescriptors, g_viewCount); return false; }
+        g_mirror.push_back(m);
+        g_mirrorCpu.push_back(pc::heap_cpu_start(m));
+    }
     if (!g_rec[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV].init(pcdev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1u << 21) ||
         !g_rec[D3D12_DESCRIPTOR_HEAP_TYPE_RTV].init(pcdev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1u << 14) ||
         !g_rec[D3D12_DESCRIPTOR_HEAP_TYPE_DSV].init(pcdev, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1u << 12))
@@ -202,7 +236,18 @@ bool ensure(Device* dev) {
 }
 
 uint64_t pc_view_cpu(uint32_t i) { return g_pcCpu + (uint64_t)i * g_pcInc; }
-uint64_t mirror_cpu(uint32_t i) { return g_mirrorCpu + (uint64_t)i * g_pcInc; }
+uint64_t mirror_cpu(uint32_t i) { return g_mirrorCpu[i / kMirrorChunk] + (uint64_t)(i % kMirrorChunk) * g_pcInc; }
+// Copies n mirror descriptors from slot `first` to the PC handle dst (a range may span two of the
+// mirror's heaps).
+void mirror_copy(uint64_t dst, uint32_t first, uint32_t n) {
+    while (n) {
+        const uint32_t k = std::min(n, kMirrorChunk - first % kMirrorChunk);
+        pc::copy_descriptors_simple(dev_extra(g_dev)->pcDevice, k, dst, mirror_cpu(first), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        dst += (uint64_t)k * g_pcInc;
+        first += k;
+        n -= k;
+    }
+}
 // Title view slots are numbered past what a PC heap holds (a driver limit of a million
 // descriptors; one title's heap alone has 1.2 million: views it keeps, at the start, and rings it
 // builds each frame's tables in, which come round every few seconds). The PC heap is therefore a
@@ -223,7 +268,7 @@ void page_touch(uint32_t pg) {
 void page_fill(uint32_t pg, uint32_t at) {
     const uint32_t first = pg * kPageSlots, n = std::min(kPageSlots, g_viewCount - first);
     if (!g_pgWritten[pg]) return;
-    pc::copy_descriptors_simple(dev_extra(g_dev)->pcDevice, n, pc_view_cpu(at * kPageSlots), mirror_cpu(first), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    mirror_copy(pc_view_cpu(at * kPageSlots), first, n);
     for (uint32_t k = 0; k < n; k++) {
         uint32_t* w = (uint32_t*)slot_ptr(first + k);
         if (!(w[1] & kDescTexture) || w[4] != kMagic || w[0] == at * kPageSlots + k) continue;
@@ -547,7 +592,11 @@ void materialize(uint32_t i) {
     uint64_t rec;
     if (t.magic == kMagic) {
         if (g_rec[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV].resolve(t, &rec)) {
+            XSL_TRACE("gfx.desc", "slot %u <- record %u (gen %u, type %x): %llx", i, t.record, t.gen, t.type, (unsigned long long)rec);
             set_slot(i, rec);
+        } else if ((t.type >> 2) && stage_pc_of_index((t.type >> 2) - 1, &rec)) {
+            XSL_TRACE("gfx.desc", "slot %u <- stage index %u: %llx", i, (t.type >> 2) - 1, (unsigned long long)rec);
+            set_slot(i, rec);   // copied from a stage slot: that slot's PC descriptor
         } else {
             // (The title wrote its own descriptor over a slot whose other half still held an old
             // tag, or the view was released: the PC slot must not keep what it had.)
@@ -627,8 +676,29 @@ uint64_t desc_rtv_dsv_heap(Device* dev, D3D12_DESCRIPTOR_HEAP_TYPE type, uint32_
     g_rtvDsv.push_back({p, count, slot, type});
     return (uint64_t)p;
 }
+uint64_t desc_stage_heap(Device* dev, uint64_t pcStart, uint32_t count, uint32_t pcInc) {
+    std::lock_guard<std::mutex> g(g_mu);
+    if (!enabled() || !ensure(dev) || !count || (uint64_t)g_stageNext + count >= (1u << 30)) return 0;
+    if (count > kMirrorChunk) {   // its PC heap's handles may not reach that far (see g_mirror)
+        static volatile long n = 0;
+        if (InterlockedIncrement(&n) <= 3) XSL_WARN(CH, "CPU-only view heap of %u descriptors: past %u its PC handles may not work on every driver", count, kMirrorChunk);
+    }
+    auto* p = (uint8_t*)VirtualAlloc(nullptr, (size_t)count * kViewSlot, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!p) return 0;
+    g_stageHeaps.push_back({p, count, pcStart, pcInc, g_stageNext});
+    g_stageNext += count;
+    static volatile long n = 0;
+    if (InterlockedIncrement(&n) == 1) XSL_INFO(CH, "CPU-only view heaps in console layout too (their PC handles are not addresses on every driver)");
+    return (uint64_t)p;
+}
 void desc_rtv_dsv_heap_free(uint64_t base) {
     std::lock_guard<std::mutex> g(g_mu);
+    for (auto it = g_stageHeaps.begin(); it != g_stageHeaps.end(); ++it)
+        if ((uint64_t)it->base == base) {   // its stage indices are not reused: tags naming them stop resolving
+            VirtualFree(it->base, 0, MEM_RELEASE);
+            g_stageHeaps.erase(it);
+            return;
+        }
     for (auto it = g_rtvDsv.begin(); it != g_rtvDsv.end(); ++it)
         if ((uint64_t)it->base == base) {
             VirtualFree(it->base, 0, MEM_RELEASE);
@@ -971,7 +1041,7 @@ static uint64_t table_fresh(uint64_t pcGpu, uint32_t count) {
     if (g_freshNext + count > kFreshPages * kPageSlots) g_freshNext = 0;
     const uint32_t at = g_freshFirst + g_freshNext;
     g_freshNext += count;
-    pc::copy_descriptors_simple(dev_extra(g_dev)->pcDevice, count, pc_view_cpu(at), mirror_cpu((uint32_t)t0), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    mirror_copy(pc_view_cpu(at), (uint32_t)t0, count);
     g_fixFresh++;
     return g_pcGpu + (uint64_t)at * g_pcInc;
 }
@@ -1039,7 +1109,7 @@ uint64_t desc_begin_write(uint64_t h, D3D12_DESCRIPTOR_HEAP_TYPE type, Tag* tagO
     // Render-target and depth views may be created anywhere: on the console a descriptor is plain
     // data, and titles keep such views in memory of their own (and copy them around).
     const bool rtvDsv = type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
-    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ? view_slot(h, &i) : (rtvDsv && h != 0)) {
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ? view_slot(h, &i) || stage_heap(h, &i) : (rtvDsv && h != 0)) {
         uint64_t rec;
         *tagOut = g_rec[type].allocate(type, &rec);
         if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) { g_rec[type].kind[tagOut->record] = t_kind; g_rec[type].src[tagOut->record] = t_src; t_kind = 0; t_src = 0; }
@@ -1051,6 +1121,18 @@ void desc_commit(uint64_t h, D3D12_DESCRIPTOR_HEAP_TYPE type, const Tag& tag) {
     std::lock_guard<std::mutex> g(g_mu);
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         uint32_t i;
+        if (const StageHeap* st = view_slot(h, &i) ? nullptr : stage_heap(h, &i)) {   // a stage slot
+            uint8_t* s = (uint8_t*)h;
+            memset(s, 0, kViewSlot);
+            if (t_has_payload) { memcpy(s, t_payload, sizeof t_payload); t_has_payload = false; }
+            Tag t = tag;
+            t.type |= (st->first + i + 1) << 2;
+            memcpy(s + kTagOffset, &t, sizeof t);
+            uint64_t rec;
+            if (g_rec[type].resolve(tag, &rec))
+                pc::copy_descriptors_simple(dev_extra(g_dev)->pcDevice, 1, stage_pc(*st, i), rec, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            return;
+        }
         if (!view_slot(h, &i)) return;
         uint8_t* s = slot_ptr(i);
         memset(s, 0, kViewSlot);
@@ -1079,7 +1161,28 @@ bool desc_copy(uint32_t n, uint64_t dst, uint64_t src, D3D12_DESCRIPTOR_HEAP_TYP
     if (!g_ready) return false;
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         uint32_t di, si;
-        if (!view_slot(dst, &di) || !view_slot(src, &si)) return false;
+        const bool dv = view_slot(dst, &di), sv = view_slot(src, &si);
+        const StageHeap* ds = dv ? nullptr : stage_heap(dst, &di);
+        const StageHeap* ss = sv ? nullptr : stage_heap(src, &si);
+        if ((!dv && !ds) || (!sv && !ss)) return false;
+        if (ds || ss) {
+            // A stage slot on one side: the bytes move; a view slot then takes the descriptor its
+            // bytes name (tag or console buffer descriptor), a stage slot the source's PC descriptor.
+            memmove((void*)dst, (const void*)src, (size_t)n * kViewSlot);
+            PcObj pcdev = dev_extra(g_dev)->pcDevice;
+            for (uint32_t k = 0; k < n; k++) {
+                if (dv) {
+                    materialize(di + k);
+                    uint32_t* w = (uint32_t*)slot_ptr(di + k);
+                    if (w[1] & kDescTexture) w[0] = pc_slot(di + k);   // texture payloads name their own slot (in the PC heap)
+                    snapshot_set(di + k, w);
+                } else {
+                    uint64_t from = sv ? mirror_cpu(si + k) : stage_pc(*ss, si + k);
+                    pc::copy_descriptors_simple(pcdev, 1, stage_pc(*ds, di + k), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                }
+            }
+            return true;
+        }
         {
             static bool on = [] { char b[4]; return GetEnvironmentVariableA("XSL_RT_DEBUG", b, 4) && b[0] == '1'; }();
             static volatile long cn = 0;
@@ -1115,7 +1218,11 @@ uint64_t desc_pc_cpu(uint64_t h, D3D12_DESCRIPTOR_HEAP_TYPE type) {
     if (!g_ready || !h) return h;
     std::lock_guard<std::mutex> g(g_mu);
     uint32_t i;
-    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) return view_slot(h, &i) ? mirror_cpu(i) : h;   // the slot's current PC descriptor
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {   // the slot's current PC descriptor
+        if (view_slot(h, &i)) return mirror_cpu(i);
+        if (const StageHeap* s = stage_heap(h, &i)) return stage_pc(*s, i);
+        return h;
+    }
     if (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV) return h;
     // A render-target or depth view: its tag, wherever the descriptor lies (the layer's heaps, or a
     // copy the title keeps in its own memory). Memory that is not readable resolves to nothing.

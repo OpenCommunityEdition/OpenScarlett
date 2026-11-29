@@ -83,7 +83,11 @@ zlib, BCPack, zlib+BCPack; error records; cancellation; fence signals) — all p
   descriptor). Title CPU handles therefore point into layer-owned, console-layout descriptor memory:
   layer-created views are tags naming immutable PC records, inline Xbox CBVs are decoded, and dirty
   slots (write watch) are synced to PC descriptors before each `ExecuteCommandLists`
-  (`XSL_SHADOW_DESCRIPTORS=0` disables). The `_nodebug` sample builds exercise it.
+  (`XSL_SHADOW_DESCRIPTORS=0` disables). The `_nodebug` sample builds exercise it. CPU-only view heaps
+  get console-layout slots as well: retail titles copy descriptors out of them inline, and a driver's
+  CPU handles need not be addresses (NVIDIA's for such heaps are small integers, which a title reads
+  through and faults). The layer's CPU-only mirror of the view slots is made of heaps of 2^19
+  descriptors: one heap of 1.2 million is created on Pascal, but copies past 2^20 fault in the driver.
 - **Barrier states**: console drivers tolerate a `StateBefore` that is not the resource's state (the
   samples' `Present()` after a compute pass). Within one command list the layer starts such a
   transition from the state the previous transition left (`XSL_BARRIER_FIX=0` disables).
