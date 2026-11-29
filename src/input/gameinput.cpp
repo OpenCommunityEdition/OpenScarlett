@@ -25,6 +25,7 @@ extern "C" {
 
 #include <GameInput.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <cstdio>
@@ -170,26 +171,33 @@ std::atomic<bool> g_title_reads_keyboard{false};
 // the first gamepad and as the matching key. Buttons: A B X Y Menu View Up Down Left Right (keys Enter
 // Escape and arrows for A/Menu, B/View and the D-pad); RUp RDown LUp LDown push the right or left
 // stick fully up or down.
+// XSL_INPUT_TRIGGER=<path>: whenever <path> exists, the buttons it names ("Down,A" or "A:500 B", with
+// optional hold times) are pressed one after another, 600 ms apart, and <path> is deleted (stepping
+// through a title's menus from a script that looks at captures in between).
 struct ScriptedPress { uint64_t at_ms; uint32_t pad; int vk; uint64_t hold_ms; int stick; };
+bool parse_press(const char* btn, uint64_t at, unsigned hold, std::vector<ScriptedPress>& out) {
+    static const struct { const char* n; uint32_t pad; int vk; } names[] = {
+        {"A", GameInputGamepadA, VK_RETURN}, {"B", GameInputGamepadB, VK_ESCAPE}, {"X", GameInputGamepadX, 'C'}, {"Y", GameInputGamepadY, 'V'},
+        {"Menu", GameInputGamepadMenu, VK_RETURN}, {"View", GameInputGamepadView, VK_ESCAPE}, {"Up", GameInputGamepadDPadUp, VK_UP},
+        {"Down", GameInputGamepadDPadDown, VK_DOWN}, {"Left", GameInputGamepadDPadLeft, VK_LEFT}, {"Right", GameInputGamepadDPadRight, VK_RIGHT}};
+    static const struct { const char* n; int stick; } sticks[] = {{"RUp", 1}, {"RDown", 2}, {"LUp", 3}, {"LDown", 4}};
+    for (auto& n : names)
+        if (!_stricmp(n.n, btn)) { out.push_back({at, n.pad, n.vk, hold, 0}); return true; }
+    for (auto& n : sticks)
+        if (!_stricmp(n.n, btn)) { out.push_back({at, 0, 0, hold, n.stick}); return true; }
+    return false;
+}
 const std::vector<ScriptedPress>& input_script() {
     static std::vector<ScriptedPress> v = [] {
         std::vector<ScriptedPress> r;
         char b[512];
         if (!GetEnvironmentVariableA("XSL_INPUT_SCRIPT", b, sizeof b)) return r;
-        static const struct { const char* n; uint32_t pad; int vk; } names[] = {
-            {"A", GameInputGamepadA, VK_RETURN}, {"B", GameInputGamepadB, VK_ESCAPE}, {"X", GameInputGamepadX, 'C'}, {"Y", GameInputGamepadY, 'V'},
-            {"Menu", GameInputGamepadMenu, VK_RETURN}, {"View", GameInputGamepadView, VK_ESCAPE}, {"Up", GameInputGamepadDPadUp, VK_UP},
-            {"Down", GameInputGamepadDPadDown, VK_DOWN}, {"Left", GameInputGamepadDPadLeft, VK_LEFT}, {"Right", GameInputGamepadDPadRight, VK_RIGHT}};
-        static const struct { const char* n; int stick; } sticks[] = {{"RUp", 1}, {"RDown", 2}, {"LUp", 3}, {"LDown", 4}};
         for (char* t = strtok(b, ","); t; t = strtok(nullptr, ",")) {
             double sec = 0;
             char btn[16] = {};
             unsigned hold = 300;
             if (sscanf(t, "%lf:%15[^:]:%u", &sec, btn, &hold) < 2) continue;
-            for (auto& n : names)
-                if (!_stricmp(n.n, btn)) r.push_back({(uint64_t)(sec * 1000), n.pad, n.vk, hold, 0});
-            for (auto& n : sticks)
-                if (!_stricmp(n.n, btn)) r.push_back({(uint64_t)(sec * 1000), 0, 0, hold, n.stick});
+            parse_press(btn, (uint64_t)(sec * 1000), hold, r);
         }
         XSL_INFO(CH, "input script: %zu scripted presses", r.size());
         return r;
@@ -197,18 +205,60 @@ const std::vector<ScriptedPress>& input_script() {
     return v;
 }
 uint64_t g_start_ms = GetTickCount64();
+const char* input_trigger() {
+    static char path[MAX_PATH] = "";
+    static bool init = (GetEnvironmentVariableA("XSL_INPUT_TRIGGER", path, sizeof path), true);
+    (void)init;
+    return path;
+}
+bool scripted_input_on() { return !input_script().empty() || input_trigger()[0]; }
+std::mutex g_live_mu;
+std::vector<ScriptedPress> g_live;   // presses read from the trigger file
+// The trigger file, looked at every 100 ms: its presses join g_live. Returns g_live's presses.
+std::vector<ScriptedPress> live_presses(uint64_t now) {
+    std::lock_guard<std::mutex> g(g_live_mu);
+    static uint64_t lastCheck = 0;
+    const char* path = input_trigger();
+    if (path[0] && now - lastCheck >= 100) {
+        lastCheck = now;
+        if (FILE* f = fopen(path, "rb")) {
+            char b[512] = {};
+            size_t n = fread(b, 1, sizeof b - 1, f);
+            fclose(f);
+            b[n] = 0;
+            DeleteFileA(path);
+            uint64_t at = now;
+            size_t before = g_live.size();
+            char* ctx = nullptr;
+            for (char* t = strtok_s(b, ", \t\r\n", &ctx); t; t = strtok_s(nullptr, ", \t\r\n", &ctx)) {
+                char btn[16] = {};
+                unsigned hold = 200;
+                if (sscanf(t, "%15[^:]:%u", btn, &hold) < 1) continue;
+                if (parse_press(btn, at, hold, g_live)) at += 600;
+            }
+            XSL_INFO(CH, "input trigger: %zu presses", g_live.size() - before);
+        }
+        g_live.erase(std::remove_if(g_live.begin(), g_live.end(), [&](const ScriptedPress& p) { return now > p.at_ms + p.hold_ms + 1000; }), g_live.end());
+    }
+    return g_live;
+}
 void scripted(uint32_t* pad, std::vector<int>* vks) {
     uint64_t now = GetTickCount64() - g_start_ms;
-    for (auto& p : input_script())
+    auto press = [&](const ScriptedPress& p) {
         if (!p.stick && now >= p.at_ms && now < p.at_ms + p.hold_ms) {
             if (pad) *pad |= p.pad;
             if (vks) vks->push_back(p.vk);
         }
+    };
+    for (auto& p : input_script()) press(p);
+    for (auto& p : live_presses(now)) press(p);
 }
 // Scripted stick pushes: the vertical deflection of the right and of the left stick, if any.
 void scripted_sticks(float* ry, float* ly) {
     uint64_t now = GetTickCount64() - g_start_ms;
-    for (auto& p : input_script())
+    std::vector<ScriptedPress> all = input_script();
+    for (auto& p : live_presses(now)) all.push_back(p);
+    for (auto& p : all)
         if (p.stick && now >= p.at_ms && now < p.at_ms + p.hold_ms) {
             float v = (p.stick & 1) ? 1.0f : -1.0f;
             if (p.stick <= 2) *ry = v;
@@ -221,7 +271,7 @@ bool pad_state(DWORD slot, GameInputGamepadState* s) {
     *s = {};
     XINPUT_STATE x{};
     if (pad_get(slot, &x) != ERROR_SUCCESS) {
-        if (slot == 0 && !input_script().empty()) {   // scripted presses need no physical pad
+        if (slot == 0 && scripted_input_on()) {   // scripted presses need no physical pad
             uint32_t o = 0;
             scripted(&o, nullptr);
             s->buttons = (GameInputGamepadButtons)o;
@@ -825,7 +875,7 @@ DWORD WINAPI poll_thread(void*) {
             for (Device* d : devices()) {
                 if (d->type != Dev::Pad) continue;
                 XINPUT_STATE x;
-                bool now = (pad_get(d->slot, &x) == ERROR_SUCCESS) || (d->slot == 0 && !input_script().empty());
+                bool now = (pad_get(d->slot, &x) == ERROR_SUCCESS) || (d->slot == 0 && scripted_input_on());
                 if (now == d->connected) continue;
                 GameInputDeviceStatus prev = d->status();
                 d->connected = now;
@@ -885,7 +935,7 @@ void start_threads() {
     std::call_once(once, [] {
         for (Device* d : devices()) {
             XINPUT_STATE x;
-            if (d->type == Dev::Pad) d->connected = (pad_get(d->slot, &x) == ERROR_SUCCESS) || (d->slot == 0 && !input_script().empty());   // scripted input: a virtual pad
+            if (d->type == Dev::Pad) d->connected = (pad_get(d->slot, &x) == ERROR_SUCCESS) || (d->slot == 0 && scripted_input_on());   // scripted input: a virtual pad
             if (d->connected) record(d);
         }
         CloseHandle(CreateThread(nullptr, 0, raw_thread, nullptr, 0, nullptr));
