@@ -319,6 +319,12 @@ bool compile_deferred();
 bool deferring();                 // defer_compiles(true) is in effect on this thread
 void defer_now();                 // the pipeline being built is one to build elsewhere (compile_deferred() becomes true)
 size_t heavy_pipeline_bytes();    // translated shader bytes from which the driver's compile counts as long (XSL_PSO_HEAVY_KB, default 256)
+// The optional shader features (named) that the shaders of the last graphics or compute pipeline
+// this thread failed to create need and the device lacks; "" when none or it did not fail.
+const char* missing_host_features();
+// Why the last pipeline this thread failed to create was not handed to the driver ("" if it was):
+// the GPU driver's compiler gave up on it or ended a run on it (bad-pipelines.txt).
+const char* pso_failure_note();
 void free_container(void* p);
 // Rectangle lists (rect_gs.cpp): a geometry shader that turns each three-vertex rectangle of the
 // console vertex shader `vs` (its container, as the title gave it) into a four-vertex strip. The

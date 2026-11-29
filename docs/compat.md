@@ -140,3 +140,11 @@ zlib, BCPack, zlib+BCPack; error records; cancellation; fence signals) — all p
   for it; Zen 1/Zen+ and older Intel CPUs lack it and the title stops with an illegal instruction. On such a
   host each CLWB is rewritten at its first execution as CLFLUSHOPT (or CLFLUSH), which also writes the line
   back (`src/platform/cpu_compat.cpp`).
+- **GPUs without DirectX 12 Ultimate features**: console titles ship DXIL (Microsoft's console BVH builder,
+  for one) that needs optional shader features such as native 16-bit ops; a GPU without them (Pascal) cannot
+  create those pipelines, and the driver may fail to compile others. On the console a pipeline is always
+  created, so titles treat a failure as fatal: such pipelines get placeholders (their work is skipped), and
+  the log names the features the GPU lacks. One of them ends the process inside NVIDIA's compiler on Pascal
+  (a fail-fast nothing can catch): compiles of a title's own DXIL run one at a time and are journaled, so
+  the pipeline that ended a run joins those the compiler gave up on (`bad-pipelines.txt`) and gets a
+  placeholder in later runs.
