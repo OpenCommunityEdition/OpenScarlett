@@ -4370,12 +4370,32 @@ std::vector<TileCoord> resource_tiles(PcObj dev, PcObj res) {
     }
     return out;
 }
-HRESULT_T create_page_pool_heap(PcObj dev, uint64_t bytes, PcObj* out) {
+// Resource heap tier 1 (GPUs up to NVIDIA Pascal): a heap holds buffers, textures, or
+// render-target and depth textures, never two of these.
+bool heap_tier1(PcObj dev) {
+    static const bool t1 = [&] {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS o{};
+        if (FAILED(as<ID3D12Device>(dev)->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof o))) return false;
+        if (o.ResourceHeapTier < D3D12_RESOURCE_HEAP_TIER_2)
+            XSL_INFO(CH, "resource heap tier 1: buffers, textures and render-target/depth textures need heaps of their own");
+        return o.ResourceHeapTier < D3D12_RESOURCE_HEAP_TIER_2;
+    }();
+    return t1;
+}
+int heap_category(PcObj dev, PcObj res) {
+    if (!heap_tier1(dev)) return -1;
+    D3D12_RESOURCE_DESC d = as<ID3D12Resource>(res)->GetDesc();
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return 0;
+    return (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) ? 2 : 1;
+}
+HRESULT_T create_page_pool_heap(PcObj dev, uint64_t bytes, int category, PcObj* out) {
     D3D12_HEAP_DESC hd{};
     hd.SizeInBytes = bytes;
     hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
     hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    hd.Flags = D3D12_HEAP_FLAG_NONE;  // buffers and textures (resource heap tier 2)
+    static const D3D12_HEAP_FLAGS kOnly[] = {D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                                             D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES};
+    hd.Flags = category >= 0 && category < 3 ? kOnly[category] : D3D12_HEAP_FLAG_NONE;  // NONE: buffers and textures (tier 2)
     return logged(as<ID3D12Device>(dev)->CreateHeap(&hd, IID_PPV_ARGS(reinterpret_cast<ID3D12Heap**>(out))), "CreateHeap(page pool)");
 }
 void queue_map_tiles(PcObj q, PcObj res, uint32_t n, const TileCoord* tiles, PcObj heap, const uint32_t* heapPages) {

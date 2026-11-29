@@ -140,6 +140,9 @@ zlib, BCPack, zlib+BCPack; error records; cancellation; fence signals) — all p
   for it; Zen 1/Zen+ and older Intel CPUs lack it and the title stops with an illegal instruction. On such a
   host each CLWB is rewritten at its first execution as CLFLUSHOPT (or CLFLUSH), which also writes the line
   back (`src/platform/cpu_compat.cpp`).
+- **Resource heap tier 1** (GPUs up to NVIDIA Pascal): a heap holds buffers, textures or render-target/depth
+  textures, not two of these. A console page pool becomes one PC heap per category of resource that maps its
+  pages, made at the first such mapping (a page mapped into two categories is two pages on such a GPU).
 - **GPUs without DirectX 12 Ultimate features**: console titles ship DXIL (Microsoft's console BVH builder,
   for one) that needs optional shader features such as native 16-bit ops; a GPU without them (Pascal) cannot
   create those pipelines, and the driver may fail to compile others. On the console a pipeline is always

@@ -70,7 +70,12 @@ HRESULT_T create_heap(PcObj dev, const void* desc, PcObj* out);
 struct TileCoord { uint32_t x, y, z, subresource; };
 HRESULT_T create_reserved_resource(PcObj dev, const void* desc, uint32_t state, const void* clear, PcObj* out);
 std::vector<TileCoord> resource_tiles(PcObj dev, PcObj res);  // every 64 KB tile, in a fixed linear order
-HRESULT_T create_page_pool_heap(PcObj dev, uint64_t bytes, PcObj* out);
+// The heap category a resource's tiles must come from on a GPU of resource heap tier 1, which
+// keeps them apart: 0 buffers, 1 textures, 2 render-target/depth textures; -1 on tier 2 (one heap
+// holds all).
+int heap_category(PcObj dev, PcObj res);
+bool heap_tier1(PcObj dev);
+HRESULT_T create_page_pool_heap(PcObj dev, uint64_t bytes, int category, PcObj* out);   // category as above
 // Map tiles[i] of `res` to page heapPages[i] of `heap`, or unmap them all when heap is null.
 void queue_map_tiles(PcObj queue, PcObj res, uint32_t n, const TileCoord* tiles, PcObj heap, const uint32_t* heapPages);
 HRESULT_T create_placed_resource(PcObj dev, PcObj heap, uint64_t offset, const void* desc, uint32_t state,
