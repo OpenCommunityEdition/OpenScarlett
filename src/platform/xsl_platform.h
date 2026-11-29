@@ -18,4 +18,7 @@ void install_host_redirects();
 void install_net_trace(HMODULE module);
 // Map the title's console drives (C: on Windows, T:) to per-title folders (console_drives.cpp).
 void install_console_drives();
+// On a host CPU without CLWB (a console instruction), rewrite each use at its first execution
+// (cpu_compat.cpp).
+void install_cpu_compat();
 }

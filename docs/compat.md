@@ -136,3 +136,7 @@ zlib, BCPack, zlib+BCPack; error records; cancellation; fence signals) — all p
   titles using unified (host) memory did not complete on this host.
 - **Captures**: `XSL_CAPTURE` captures the displayed buffer (opaque pixels);
   `XSL_CAPTURE_SOURCE=plane` captures the title's raw plane.
+- **Host CPUs older than the console's** (Zen 2): titles use CLWB (cache-line write-back) without checking
+  for it; Zen 1/Zen+ and older Intel CPUs lack it and the title stops with an illegal instruction. On such a
+  host each CLWB is rewritten at its first execution as CLFLUSHOPT (or CLFLUSH), which also writes the line
+  back (`src/platform/cpu_compat.cpp`).
